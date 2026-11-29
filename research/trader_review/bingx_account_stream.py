@@ -94,7 +94,16 @@ class AccountOrderStream:
         request = Request(url, method=method, headers={
             'X-BX-APIKEY': self.execution.api_key, 'X-SOURCE-KEY': 'BX-AI-SKILL'})
         with urlopen(request, timeout=10) as response:
-            payload = json.load(response)
+            body = response.read(65_537)
+            # Renewal need not return a new key. Accept an empty HTTP 200
+            # only for renewal of an existing key, never for key creation.
+            # HTTP 204 means missing parameters on this endpoint, not success.
+            if (method == 'PUT' and response.status == 200 and len(body) <= 65_536 and not body.strip()
+                    and isinstance(key, str) and re.fullmatch(r'[A-Za-z0-9_-]{16,256}', key)):
+                return key
+            if response.status != 200 or len(body) > 65_536:
+                raise RuntimeError('Account stream authentication failed')
+            payload = json.loads(body)
         if not isinstance(payload, dict):
             raise RuntimeError('Account stream authentication failed')
         if type(payload.get('code', 0)) is not int:

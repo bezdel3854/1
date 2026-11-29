@@ -1,5 +1,6 @@
 import contextlib
 import gzip
+import io
 import json
 import sqlite3
 import tempfile
@@ -22,6 +23,26 @@ class StreamTests(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def test_empty_successful_listen_key_renewal_keeps_existing_key(self):
+        stream = AccountOrderStream(Mock(environment='live', api_origin='https://open-api.bingx.com'), self.path)
+        response = io.BytesIO(b'')
+        response.status = 200
+        with patch('research.trader_review.bingx_account_stream.urlopen', return_value=response):
+            self.assertEqual(stream._auth('PUT', 'k' * 32), 'k' * 32)
+
+    def test_listen_key_auth_does_not_treat_invalid_responses_as_success(self):
+        stream = AccountOrderStream(Mock(environment='live', api_origin='https://open-api.bingx.com'), self.path)
+        for method, body, status in [('POST', b'', 200), ('PUT', b'', 204),
+                                     ('PUT', b'<html>failure</html>', 200),
+                                     ('PUT', b'{"code":100400}', 200),
+                                     ('PUT', b'[]', 200), ('POST', b'{}', 200)]:
+            with self.subTest(method=method, body=body, status=status):
+                response = io.BytesIO(body)
+                response.status = status
+                with patch('research.trader_review.bingx_account_stream.urlopen', return_value=response):
+                    with self.assertRaises((ValueError, RuntimeError)):
+                        stream._auth(method, 'k' * 32 if method == 'PUT' else None)
 
     def test_parent_links_preserve_large_ids_and_survive_missing_link_on_update(self):
         parent, oid = '9000000000000000001', 9000000000000000002

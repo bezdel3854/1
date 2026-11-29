@@ -159,6 +159,24 @@ class FillObserver:
         fills = self.client.get('userFillsByTime', user=self.address, startTime=start, endTime=now)
         if not isinstance(fills, list) or len(fills) >= 2000:
             raise ValueError('Invalid or capped fill history; refusing cursor advance')
+        # Validate before identity lookup/sorting. KeyError/TypeError escape
+        # the worker's recoverable API-error boundary and would kill polling.
+        for fill in fills:
+            if (not isinstance(fill, dict)
+                    or not {'coin', 'time', 'tid'}.issubset(fill)
+                    or not isinstance(fill['coin'], str) or not fill['coin']
+                    or type(fill['time']) is not int or not 0 < fill['time'] <= now + 1000
+                    or isinstance(fill['tid'], bool)
+                    or not isinstance(fill['tid'], (str, int))
+                    or not re.fullmatch(r'[0-9]+', str(fill['tid']))):
+                raise ValueError('Malformed source fill; refusing cursor advance')
+            if re.fullmatch(r'[A-Z0-9]+', fill['coin']):
+                if (not {'startPosition', 'sz', 'side', 'px'}.issubset(fill)
+                        or fill['side'] not in ('B', 'A')):
+                    raise ValueError('Malformed source execution; refusing cursor advance')
+                exact_number(fill['startPosition'])
+                exact_number(fill['sz'], True)
+                exact_number(fill['px'], True)
         # An overlapping anchor proves continuity; never silently resume over a history gap.
         def identity(f):
             return f"{f['coin']}:{f['time']}:{f['tid']}"

@@ -14,6 +14,25 @@ class Fake:
     def get(self,*args,**kwargs):return self.rows
 
 class HyperliquidTests(unittest.TestCase):
+    def test_malformed_fill_cannot_crash_poll_or_advance_cursor_and_recovery_works(self):
+        for bad in [None, {}, {**fill(), 'coin': None}, {**fill(), 'time': '1000'},
+                    {**fill(), 'tid': True}, {**fill(), 'tid': 'bad'},
+                    {k: v for k, v in fill().items() if k != 'sz'}]:
+            with self.subTest(bad=bad):
+                observer = Observer(':memory:', ADDR, 'test')
+                api = Fake([fill()])
+                source = FillObserver(observer.db, ADDR, api)
+                source.poll(now=2000)
+                before = observer.db.execute("SELECT value FROM meta WHERE key='hl_cursor'").fetchone()[0]
+                api.rows = [fill(), bad]
+                with self.assertRaises(ValueError):
+                    source.poll(now=3000)
+                self.assertEqual(observer.db.execute("SELECT value FROM meta WHERE key='hl_cursor'").fetchone()[0], before)
+                self.assertEqual(observer.db.execute('SELECT count(*) FROM hl_fills').fetchone()[0], 1)
+                api.rows = [fill(), fill(2500, 2, '2', '1')]
+                source.poll(now=3000)
+                self.assertEqual(observer.db.execute('SELECT count(*) FROM hl_fills').fetchone()[0], 2)
+
     def test_malformed_source_numbers_raise_recoverable_validation_errors(self):
         from research.trader_review.hyperliquid_feed import finite
         for invalid in (None, {}, [], True, 10**400, 'not-a-number'):
