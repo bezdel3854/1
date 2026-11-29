@@ -705,6 +705,12 @@ class StrictBingXExecution(BingXExecution):
             if (str(result.get('orderId', result.get('orderID'))) != oid
                     or result.get('symbol') != symbol or result.get('side') != params['side']
                     or 'executedQty' not in result):
+                print(json.dumps({'copy_status': 'protection_receipt_mismatch',
+                    'expected': {'order_id': oid, 'symbol': symbol, 'side': params['side']},
+                    'actual': {k: str(result[k])[:160] for k in
+                        ('orderId', 'orderID', 'symbol', 'side', 'status', 'executedQty',
+                         'origQty', 'quantity', 'type', 'positionSide') if k in result},
+                    'fields': sorted(str(k)[:60] for k in result)[:40]}, sort_keys=True), flush=True)
                 raise ReconciliationRequired('Protective order identity or fill fields differ from owned order')
             filled = number(result['executedQty'])
             old = db.execute('SELECT executed_qty FROM copy_exit_fills WHERE order_id=?', (oid,)).fetchone()
