@@ -489,6 +489,13 @@ class HyperliquidBingXCopy:
             return None
         if plan:
             ratio, actual, quantity = map(Decimal, plan)
+            if (action == 'CLOSE' and hasattr(self.execution, 'close_plan_satisfied_by_protection')
+                    and self.execution.close_plan_satisfied_by_protection(signal_id, epoch, symbol)):
+                with self.db:
+                    self.db.execute('INSERT INTO copied_signals VALUES (?)', (signal_id,))
+                print(json.dumps({'copy_status': 'close_satisfied_by_owned_protection',
+                                  'signal_id': signal_id, 'symbol': symbol}), flush=True)
+                return Decimal(0)
         else:
             if action == "CLOSE":
                 if not row:

@@ -108,6 +108,58 @@ class StreamTests(unittest.TestCase):
 
 
 class ImmediateProtectionTests(unittest.TestCase):
+    def closed_plan_after_stop(self, *, rejected=True):
+        self.copy.apply(self.event, D(0), D('.085'), self.market)
+        close = dict(self.event, orderId='close-race', action='CLOSE', side='SELL')
+        with self.db:
+            self.db.execute('INSERT INTO copy_plans VALUES (?,?,?,?)', ('close-race', '.085', '.850', '.850'))
+            if rejected:
+                client_id = self.x.client_id('close-race')
+                params = dict(symbol='BTC-USDT', side='SELL', positionSide='BOTH',
+                              type='MARKET', quantity='0.850', clientOrderId=client_id, reduceOnly='true')
+                self.db.execute('INSERT INTO bingx_submissions VALUES (?,?)', (client_id, json.dumps(params, sort_keys=True)))
+                self.db.execute('INSERT INTO bingx_submission_errors VALUES (?,?,?)', (client_id, 109400, 'definitively rejected'))
+        self.x.synchronize_exits(self.db)
+        self.assertEqual(self.db.execute('SELECT count(*) FROM copied_positions').fetchone(), (0,))
+        return close
+
+    def test_stop_already_satisfied_rejected_close_plan_does_not_block_consumer(self):
+        close = self.closed_plan_after_stop()
+        with patch.object(self.x, 'submit', wraps=self.x.submit) as submit:
+            self.assertEqual(self.copy.apply(close, D(10), D(0), self.market), D(0))
+            submit.assert_not_called()
+        self.assertEqual(self.db.execute('SELECT count(*) FROM copied_signals WHERE id=?', ('close-race',)).fetchone(), (1,))
+
+    def test_stop_already_satisfied_unsent_close_plan_does_not_send_a_new_order(self):
+        close = self.closed_plan_after_stop(rejected=False)
+        with patch.object(self.x, 'submit', wraps=self.x.submit) as submit:
+            self.assertEqual(self.copy.apply(close, D(10), D(0), self.market), D(0))
+            submit.assert_not_called()
+
+    def test_unknown_close_outcome_is_not_abandoned_even_after_stop_proof(self):
+        self.closed_plan_after_stop()
+        with self.db:
+            self.db.execute('UPDATE bingx_submission_errors SET code=109500')
+        with patch.object(self.x, 'verify_account_identity') as verify:
+            self.assertFalse(self.x.close_plan_satisfied_by_protection('close-race', 'epoch', 'BTC-USDT'))
+            verify.assert_not_called()
+        self.assertEqual(self.db.execute('SELECT count(*) FROM copied_signals WHERE id=?', ('close-race',)).fetchone(), (0,))
+
+    def test_flat_position_without_owned_protection_proof_does_not_complete_close(self):
+        self.closed_plan_after_stop()
+        with self.db:
+            self.db.execute('DELETE FROM locally_exited_epochs')
+        self.assertFalse(self.x.close_plan_satisfied_by_protection('close-race', 'epoch', 'BTC-USDT'))
+
+    def test_position_reappearing_after_stop_does_not_trigger_a_new_close(self):
+        close = self.closed_plan_after_stop()
+        self.position_qty = D('.100')
+        with patch.object(self.x, 'submit', wraps=self.x.submit) as submit:
+            with self.assertRaisesRegex(ReconciliationRequired, 'Position appeared'):
+                self.copy.apply(close, D(10), D(0), self.market)
+            submit.assert_not_called()
+        self.assertEqual(self.db.execute('SELECT count(*) FROM copied_signals WHERE id=?', ('close-race',)).fetchone(), (0,))
+
     def setUp(self):
         self.case = fixtures.StrictExecutionTests()
         self.case.setUp()

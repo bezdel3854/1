@@ -366,6 +366,22 @@ class StrictBingXExecution(BingXExecution):
     def commit_partial_ratio(self, db, epoch, ratio):
         db.execute('UPDATE copy_contracts SET ratio=? WHERE epoch=?', (str(ratio), epoch))
 
+    def close_plan_satisfied_by_protection(self, signal_id, epoch, symbol):
+        # Accepted/unknown close requests must still be reconciled by their
+        # immutable client ID. Only unsent or definitive rejections qualify.
+        if self.needs_reconciliation(signal_id):
+            return False
+        with sqlite3.connect(self.journal_path) as db:
+            proof = db.execute('SELECT 1 FROM locally_exited_epochs WHERE epoch=? AND reason=?',
+                               (epoch, 'confirmed_bot_protection_fill')).fetchone()
+            remaining = db.execute('SELECT 1 FROM copied_positions WHERE epoch=?', (epoch,)).fetchone()
+        if not proof or remaining:
+            return False
+        self.verify_account_identity()
+        if self._positions(symbol):
+            raise ReconciliationRequired('Position appeared after confirmed local exit; do not abandon close plan')
+        return True
+
     def adopt_entry_children(self, signal_id):
         from .full_copy_contract import ExitOrder
         with sqlite3.connect(self.journal_path) as db:
