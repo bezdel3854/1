@@ -709,8 +709,19 @@ class StrictBingXExecution(BingXExecution):
                     'expected': {'order_id': oid, 'symbol': symbol, 'side': params['side']},
                     'actual': {k: str(result[k])[:160] for k in
                         ('orderId', 'orderID', 'symbol', 'side', 'status', 'executedQty',
-                         'origQty', 'quantity', 'type', 'positionSide') if k in result},
+                         'origQty', 'quantity', 'type', 'positionSide', 'triggerOrderId',
+                         'mainOrderId', 'positionID', 'stopPrice', 'workingType') if k in result},
                     'fields': sorted(str(k)[:60] for k in result)[:40]}, sort_keys=True), flush=True)
+                with sqlite3.connect(self.event_journal_path) as events:
+                    ids = (oid, str(result.get('orderId', result.get('orderID'))))
+                    for event_row in events.execute('SELECT order_id,parent_id,payload FROM copy_exchange_links '
+                                                   'WHERE order_id IN (?,?) OR parent_id IN (?,?)', ids + ids):
+                        event = json.loads(event_row[2]).get('o', {})
+                        print(json.dumps({'copy_status': 'protection_link_diagnostic',
+                            'order_id': event_row[0], 'parent_id': event_row[1],
+                            'event': {k: str(v)[:160] for k,v in event.items()
+                                      if k not in ('c',)},
+                            'fields': sorted(event)}, sort_keys=True), flush=True)
                 raise ReconciliationRequired('Protective order identity or fill fields differ from owned order')
             filled = number(result['executedQty'])
             old = db.execute('SELECT executed_qty FROM copy_exit_fills WHERE order_id=?', (oid,)).fetchone()
