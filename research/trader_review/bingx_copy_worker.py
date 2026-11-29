@@ -68,14 +68,28 @@ def batch_executed_entries(db, rows, *, same_timestamp=False):
 
 
 def synchronize(source, copier, execution):
-    source.poll()
+    execution.open_blocker = None
+    try:
+        source.poll()
+    except (OSError, ValueError, RuntimeError) as error:
+        execution.open_blocker = 'source_feed_unavailable'
+        print(json.dumps({'copy_status': 'source_unavailable',
+                          'source': getattr(source, 'address', None),
+                          'error_type': type(error).__name__}), flush=True)
+        # Previously committed fills remain trustworthy. Keep processing their
+        # reductions while fencing new exposure until the source is fresh.
+        return False
     if hasattr(execution, 'synchronize_exits'):
-        execution.open_blocker = None
         try:
             execution.synchronize_exits(copier.db)
-        except (CopyBlocked, ReconciliationRequired, BingXAPIError) as error:
-            execution.open_blocker = str(error)
-            print(json.dumps({'copy_status': 'protection_blocked', 'error': str(error)}), flush=True)
+        except (OSError, ValueError, RuntimeError) as error:
+            execution.open_blocker = (str(error) if isinstance(error, (CopyBlocked, ReconciliationRequired))
+                                      else 'protection_sync_unavailable')
+            print(json.dumps({'copy_status': 'protection_blocked',
+                              'reason': execution.open_blocker,
+                              'error_type': type(error).__name__}), flush=True)
+            return False
+    return True
 
 
 def pending_rows(db):
@@ -217,12 +231,13 @@ def cycle_sources(sources, *, min_equity, allowed_symbols):
     unavailable = False
     for idx, (source, copier, execution) in enumerate(sources):
         try:
-            synchronize(source, copier, execution)
+            if synchronize(source, copier, execution) is False:
+                unavailable = True
         except (OSError, ValueError, RuntimeError) as error:
             unavailable = True
             print(json.dumps({'copy_status': 'source_unavailable', 'source': source.address,
                               'error_type': type(error).__name__}), flush=True)
-            continue
+            # Do not discard reductions already committed by earlier polls.
         rows = pending_rows(copier.db)
         if getattr(execution, 'copy_executed_entries_only', False):
             rows = batch_executed_entries(copier.db, rows, same_timestamp=True)
@@ -236,7 +251,7 @@ def cycle_sources(sources, *, min_equity, allowed_symbols):
     if unavailable or unresolved:
         for _, _, execution in sources:
             execution.open_blocker = ('another_copy_operation_requires_reconciliation' if unresolved
-                                      else 'another_trader_feed_unavailable')
+                                      else 'another_trader_sync_unavailable')
     # Preserve each source journal's ordering for equal timestamps.
     failed_sources = set()
     for _, idx, row in sorted(events, key=lambda item: (item[0], item[1], item[2][0])):

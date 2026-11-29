@@ -1,10 +1,12 @@
 import sqlite3
 import hashlib
+import json
 import time
+import types
 import unittest
 from dataclasses import replace
 from decimal import Decimal as D
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from research.trader_review.bingx_execution import HyperliquidBingXCopy, ReconciliationRequired
 from research.trader_review.strict_bingx_copy import StrictBingXExecution
@@ -12,6 +14,31 @@ import tests.test_full_copy_contract as fixtures
 
 
 class TerminalEntryTests(unittest.TestCase):
+    def test_failed_poll_blocks_add_but_existing_close_still_executes_on_strict_adapter(self):
+        from research.trader_review import bingx_copy_worker as worker
+        self.status, self.execution, self.keep_attachments = 'FILLED', D('.850'), True
+        self.apply()
+        add = dict(self.event, orderId='add-during-outage', quantity=5)
+        close = dict(self.event, orderId='close-during-outage', action='CLOSE', side='SELL', quantity=10)
+        rows = [(n, json.dumps(event), '{"startPosition":"10"}')
+                for n, event in enumerate((add, close), 1)]
+        original = self.request
+        def quote(method, path, **kwargs):
+            if path == 'quote/price':
+                return {'price': '100'}
+            if path == 'quote/contracts':
+                return [{'symbol': 'BTC-USDT', 'quantityPrecision': 3,
+                         'tradeMinQuantity': '.001', 'tradeMinUSDT': '2'}]
+            return original(method, path, **kwargs)
+        self.x._request = quote
+        source = types.SimpleNamespace(address='public-test-address', poll=Mock(side_effect=OSError('offline')))
+        with patch.object(worker, 'pending_rows', return_value=rows), patch('builtins.print'):
+            worker.cycle_sources([(source, self.copy, self.x)], min_equity=D(80), allowed_symbols=None)
+        self.assertEqual(self.position, D(0))
+        self.assertEqual(self.entry_posts(), 1)
+        self.assertEqual(self.db.execute('SELECT reason FROM copy_skips').fetchone(), ('another_trader_sync_unavailable',))
+        self.assertEqual(self.db.execute('SELECT count(*) FROM copied_positions').fetchone(), (0,))
+
     def setUp(self):
         self.case = fixtures.StrictExecutionTests()
         self.case.setUp()
@@ -71,7 +98,6 @@ class TerminalEntryTests(unittest.TestCase):
                              executedQty=str(qty), status='FILLED' if reduction else self.status)
                 self.parents[kw['clientOrderId']] = order
                 if self.keep_attachments and not reduction:
-                    import json
                     for key in ('stopLoss', 'takeProfit'):
                         if key in kw:
                             spec = json.loads(kw[key])
