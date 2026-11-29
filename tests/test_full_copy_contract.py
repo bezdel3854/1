@@ -530,6 +530,33 @@ class StrictExecutionTests(unittest.TestCase):
                                          1 if D(filled) else 0)
                 state.close()
 
+    def test_cancel_preflight_read_failure_does_not_create_a_false_dispatch_fence(self):
+        change = dict(action='cancel', source_id='100', order_id='12345')
+        params = self.contract.exits[0].bingx('BTC-USDT')
+        with sqlite3.connect(self.path) as db:
+            db.execute('INSERT INTO copy_exit_orders VALUES (?,?,?,?)',
+                       ('epoch', '100', '12345', json.dumps(params)))
+            db.commit()
+            with patch.object(self.x, '_request', side_effect=TimeoutError('preflight failed')) as api:
+                with self.assertRaises(TimeoutError):
+                    self.x._dispatch_exit(db, 'epoch', change, 'BTC-USDT')
+            api.assert_called_once_with('GET', 'trade/order', symbol='BTC-USDT', orderId='12345')
+            self.assertEqual(db.execute('SELECT count(*) FROM copy_exit_dispatch').fetchone(), (0,))
+            self.assertEqual(db.execute('SELECT order_id FROM copy_exit_orders').fetchone(), ('12345',))
+            terminal = dict(orderId='12345', symbol='BTC-USDT', status='CANCELLED', executedQty='0')
+            with patch.object(self.x, '_request', return_value=terminal) as api, \
+                    patch.object(self.x, '_orders', return_value=[]):
+                self.assertFalse(self.x._dispatch_exit(db, 'epoch', change, 'BTC-USDT'))
+            api.assert_called_once_with('GET', 'trade/order', symbol='BTC-USDT', orderId='12345')
+            self.assertEqual(db.execute('SELECT count(*) FROM copy_exit_dispatch WHERE result IS NULL').fetchone(), (0,))
+
+    def test_cancel_without_owned_metadata_never_calls_exchange(self):
+        with sqlite3.connect(self.path) as db, patch.object(self.x, '_request') as api:
+            with self.assertRaisesRegex(ReconciliationRequired, 'owned order metadata'):
+                self.x._dispatch_exit(db, 'epoch', dict(action='cancel', source_id='manual', order_id='12345'), 'BTC-USDT')
+            api.assert_not_called()
+            self.assertEqual(db.execute('SELECT count(*) FROM copy_exit_dispatch').fetchone(), (0,))
+
     def test_expiry_after_entry_preparation_releases_unsent_reservation(self):
         calls = 0
         with patch('research.trader_review.bingx_execution.time.time_ns',

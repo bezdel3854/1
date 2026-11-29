@@ -703,6 +703,21 @@ class StrictBingXExecution(BingXExecution):
     def _dispatch_exit(self, db, epoch, change, symbol):
         if not self.trading_enabled:
             raise CopyBlocked('protection_mutation_disabled')
+        action = change['action']
+        existing = None
+        if action == 'cancel':
+            if not db.execute('SELECT 1 FROM copy_exit_orders '
+                              'WHERE epoch=? AND source_id=? AND order_id=?',
+                              (epoch, change['source_id'], change['order_id'])).fetchone():
+                raise ReconciliationRequired('Cancellation lacks owned order metadata')
+            # A failed read has no uncertain write outcome. Prepare the
+            # cancellation fence only after this read succeeds, still before
+            # any DELETE. Otherwise a transient GET failure can freeze syncing.
+            response = self._request('GET', 'trade/order', symbol=symbol, orderId=change['order_id'])
+            existing = response.get('order', response)
+            if (str(existing.get('orderID', existing.get('orderId'))) != change['order_id']
+                    or existing.get('symbol') != symbol):
+                raise ReconciliationRequired('Cancellation preflight order identity differs')
         payload = json.dumps(change, sort_keys=True)
         cursor = db.execute('INSERT INTO copy_exit_dispatch(epoch,source_id,action,payload) VALUES (?,?,?,?)',
                             (epoch, change['source_id'], change['action'], payload))
@@ -715,10 +730,7 @@ class StrictBingXExecution(BingXExecution):
             db.execute('UPDATE copy_exit_dispatch SET payload=? WHERE id=?',
                        (json.dumps(change, sort_keys=True), dispatch_id))
         db.commit()  # uncertainty fence must exist BEFORE the request
-        action = change['action']
         if action == 'cancel':
-            existing = self._request('GET', 'trade/order', symbol=symbol, orderId=change['order_id'])
-            existing = existing.get('order', existing)
             if existing.get('status') not in ('FILLED', 'CANCELLED', 'CANCELED', 'EXPIRED', 'FAILED'):
                 self._request('DELETE', 'trade/order', symbol=symbol, orderId=change['order_id'])
                 response = self._request('GET', 'trade/order', symbol=symbol, orderId=change['order_id'])
