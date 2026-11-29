@@ -57,6 +57,9 @@ class TerminalEntryTests(unittest.TestCase):
         self.calls = []
         self.execution = D('.400')
         self.status = 'CANCELLED'
+        self.close_results = []
+        self.close_reply_lost = False
+        self.close_tamper = {}
         self.keep_attachments = False
         self.attachments_use_filled = False
         self.timeout_once = False
@@ -90,20 +93,26 @@ class TerminalEntryTests(unittest.TestCase):
         if path == 'trade/order' and method == 'POST':
             if kw['type'] == 'MARKET':
                 reduction = kw.get('reduceOnly') == 'true'
-                qty = D(kw['quantity']) if reduction else self.execution
+                close_status, close_qty = self.close_results.pop(0) if reduction and self.close_results else ('FILLED', kw['quantity'])
+                qty = D(close_qty) if reduction else self.execution
                 self.position += -qty if reduction else qty
                 order = dict(orderId=str(1000 + len(self.parents)), symbol='BTC-USDT',
                              side=kw['side'], type=kw['type'], positionSide=kw['positionSide'],
                              clientOrderId=kw['clientOrderId'], origQty=kw['quantity'],
-                             executedQty=str(qty), status='FILLED' if reduction else self.status)
+                             executedQty=str(qty), status=close_status if reduction else self.status)
+                if reduction:
+                    order.update(self.close_tamper)
                 self.parents[kw['clientOrderId']] = order
+                if reduction and self.close_reply_lost:
+                    self.close_reply_lost = False
+                    raise TimeoutError('lost close response')
                 if self.keep_attachments and not reduction:
                     for key in ('stopLoss', 'takeProfit'):
                         if key in kw:
                             spec = json.loads(kw[key])
                             oid = str(2000 + len(self.orders))
                             child_qty = str(qty) if self.attachments_use_filled else kw['quantity']
-                            self.orders[oid] = dict(orderId=oid, symbol='BTC-USDT', side='SELL',
+                            self.orders[oid] = dict(orderId=oid, symbol='BTC-USDT', side='SELL' if kw['side'] == 'BUY' else 'BUY',
                                 positionSide='BOTH', type=spec['type'], origQty=child_qty,
                                 quantity=child_qty, executedQty='0', status='NEW',
                                 stopPrice=spec['stopPrice'], workingType=spec['workingType'], reduceOnly='true')
@@ -142,6 +151,138 @@ class TerminalEntryTests(unittest.TestCase):
     def entry_posts(self):
         return sum(m == 'POST' and p == 'trade/order' and k['type'] == 'MARKET'
                    and k.get('reduceOnly') != 'true' for m, p, k in self.calls)
+
+    def prepare_close(self, source_quantity=10):
+        self.status, self.execution, self.keep_attachments = 'FILLED', D('.850'), True
+        self.apply()
+        close = dict(self.event, orderId='source-close', action='CLOSE', side='SELL', quantity=source_quantity)
+        self.x.set_context(close, D(10), D('.085'))
+        return close
+
+    def apply_close(self, close):
+        return self.copy.apply(close, D(10), D('.085'), self.market)
+
+    def close_posts(self):
+        return [kw for method, path, kw in self.calls if method == 'POST' and path == 'trade/order'
+                and kw.get('reduceOnly') == 'true' and kw['type'] == 'MARKET']
+
+    def test_cancelled_partial_close_finishes_only_remaining_risk(self):
+        close = self.prepare_close()
+        self.close_results = [('CANCELLED', '.300')]
+        with self.assertRaisesRegex(ReconciliationRequired, 'Partial close committed'):
+            self.apply_close(close)
+        self.assertEqual(self.position, D('.550'))
+        self.assertEqual(self.apply_close(close), D(0))
+        self.assertEqual([D(o['quantity']) for o in self.close_posts()], [D('.850'), D('.550')])
+        self.assertEqual(self.db.execute('SELECT count(*) FROM copy_close_attempts').fetchone(), (2,))
+        self.assertIsNone(self.apply_close(close))
+        self.assertEqual(len(self.close_posts()), 2)
+
+    def test_partial_source_close_keeps_intended_remaining_position(self):
+        close = self.prepare_close(source_quantity=5)
+        self.close_results = [('CANCELLED', '.200')]
+        with self.assertRaises(ReconciliationRequired):
+            self.apply_close(close)
+        self.assertEqual(self.apply_close(close), D('.425'))
+        self.assertEqual([D(o['quantity']) for o in self.close_posts()], [D('.425'), D('.225')])
+        self.assertEqual(self.position, D('.425'))
+
+    def test_lost_remainder_close_reply_is_recovered_without_reposting(self):
+        close = self.prepare_close()
+        self.close_results = [('CANCELLED', '.300')]
+        with self.assertRaises(ReconciliationRequired):
+            self.apply_close(close)
+        self.close_reply_lost = True
+        with self.assertRaises(TimeoutError):
+            self.apply_close(close)
+        self.assertEqual(self.position, D(0))
+        self.assertEqual(self.apply_close(close), D(0))
+        self.assertEqual(len(self.close_posts()), 2)
+
+    def test_crash_before_partial_close_commit_deducts_execution_once(self):
+        close = self.prepare_close()
+        self.close_results = [('CANCELLED', '.300')]
+        with patch.object(self.x, 'confirmed_reduction_quantity', side_effect=RuntimeError('crash before commit')):
+            with self.assertRaisesRegex(RuntimeError, 'crash before commit'):
+                self.apply_close(close)
+        self.assertEqual(D(self.db.execute('SELECT quantity FROM copied_positions').fetchone()[0]), D('.850'))
+        with self.assertRaises(ReconciliationRequired):
+            self.apply_close(close)
+        self.assertEqual(D(self.db.execute('SELECT quantity FROM copied_positions').fetchone()[0]), D('.550'))
+        self.assertEqual(self.apply_close(close), D(0))
+        self.assertEqual(len(self.close_posts()), 2)
+
+    def test_zero_fill_close_without_progress_does_not_loop_market_orders(self):
+        close = self.prepare_close()
+        self.close_results = [('CANCELLED', '0')]
+        with self.assertRaises(ReconciliationRequired):
+            self.apply_close(close)
+        with self.assertRaisesRegex(ReconciliationRequired, 'no progress'):
+            self.apply_close(close)
+        self.assertEqual(len(self.close_posts()), 1)
+
+    def test_partial_close_wrong_identity_never_commits_or_creates_remainder(self):
+        close = self.prepare_close()
+        self.close_results = [('CANCELLED', '.300')]
+        self.close_tamper = {'side': 'BUY'}
+        for _ in range(2):
+            with self.assertRaisesRegex(ReconciliationRequired, 'not confirmed terminal'):
+                self.apply_close(close)
+        self.assertEqual(D(self.db.execute('SELECT quantity FROM copied_positions').fetchone()[0]), D('.850'))
+        self.assertEqual(len(self.close_posts()), 1)
+
+    def test_rejected_close_after_journaled_protection_progress_uses_only_remainder(self):
+        close = self.prepare_close()
+        root = close['orderId']
+        client_id = self.x.client_id(root)
+        params = dict(symbol='BTC-USDT', side='SELL', positionSide='BOTH', type='MARKET',
+                      quantity='0.850', clientOrderId=client_id, reduceOnly='true')
+        # Snapshot after a separately confirmed protective fill reduced managed risk.
+        self.position = D('.650')
+        with self.db:
+            self.db.execute('INSERT INTO copy_plans VALUES (?,?,?,?)', (root, '.085', '.850', '.850'))
+            self.db.execute('UPDATE copied_positions SET quantity=?', ('.650',))
+            self.db.execute('INSERT INTO bingx_submissions VALUES (?,?)', (client_id, json.dumps(params)))
+            self.db.execute('INSERT INTO bingx_submission_errors VALUES (?,?,?)', (client_id, 109400, 'rejected'))
+        with self.assertRaises(ReconciliationRequired):
+            self.apply_close(close)
+        self.assertEqual(self.apply_close(close), D(0))
+        self.assertEqual([D(o['quantity']) for o in self.close_posts()], [D('.650')])
+
+    def test_filled_close_still_requires_matching_immutable_order_identity(self):
+        close = self.prepare_close()
+        self.close_tamper = {'clientOrderId': 'unrelated-order'}
+        with self.assertRaisesRegex(ReconciliationRequired, 'not confirmed terminal'):
+            self.apply_close(close)
+        self.assertEqual(D(self.db.execute('SELECT quantity FROM copied_positions').fetchone()[0]), D('.850'))
+        self.assertEqual(self.db.execute('SELECT count(*) FROM copied_signals WHERE id=?', (close['orderId'],)).fetchone(), (0,))
+
+    def test_journaled_protection_between_partial_attempts_reduces_next_request(self):
+        close = self.prepare_close()
+        self.close_results = [('CANCELLED', '.300')]
+        with self.assertRaises(ReconciliationRequired):
+            self.apply_close(close)
+        # Protection reconciliation has confirmed and committed another .200.
+        self.position = D('.350')
+        with self.db:
+            self.db.execute('UPDATE copied_positions SET quantity=?', ('.350',))
+        self.assertEqual(self.apply_close(close), D(0))
+        self.assertEqual([D(o['quantity']) for o in self.close_posts()], [D('.850'), D('.350')])
+
+    def test_protection_after_unsent_attempt_preparation_supersedes_stale_quantity(self):
+        close = self.prepare_close()
+        root = close['orderId']
+        self.position = D('.650')
+        with self.db:
+            self.db.execute('INSERT INTO copy_plans VALUES (?,?,?,?)', (root, '.085', '.850', '.850'))
+            self.db.execute('INSERT INTO copy_close_attempts VALUES (?,?,?,?,?,NULL)',
+                            (root, 0, root, '.850', '.850'))
+            self.db.execute('UPDATE copied_positions SET quantity=?', ('.650',))
+        with self.assertRaisesRegex(ReconciliationRequired, 'Protection reduced an unsent close'):
+            self.apply_close(close)
+        self.assertEqual(self.close_posts(), [])
+        self.assertEqual(self.apply_close(close), D(0))
+        self.assertEqual([D(o['quantity']) for o in self.close_posts()], [D('.650')])
 
     def test_two_sources_have_distinct_client_ids_and_legacy_orders_keep_their_id(self):
         peer = StrictBingXExecution('test-key', 'test-secret', self.case.tmp.name + '/peer.sqlite',

@@ -15,6 +15,19 @@ from research.trader_review.bingx_execution import (
 
 
 class SubmissionRecoveryTests(unittest.TestCase):
+    def test_saved_submission_recovery_does_not_depend_on_fresh_mode_or_entry_settings(self):
+        with patch.object(self.execution, '_request', side_effect=[{}, TimeoutError('read lost')]):
+            with self.assertRaises(TimeoutError):
+                self.execution.submit('mode-outage', 'BTC-USDT', 'BUY', Decimal('.001'))
+        with patch.object(self.execution, 'hedge_mode', side_effect=RuntimeError('mode endpoint unavailable')) as mode, \
+                patch.object(self.execution, 'opening_parameters', side_effect=AssertionError('immutable preparation')) as prepare, \
+                patch.object(self.execution, '_request', return_value={'status': 'FILLED', 'executedQty': '.001'}) as api:
+            self.execution.submit('mode-outage', 'BTC-USDT', 'BUY', Decimal('.001'))
+        mode.assert_not_called()
+        prepare.assert_not_called()
+        self.assertEqual(api.call_count, 1)
+        self.assertEqual(api.call_args.args, ('GET', 'trade/order'))
+
     def test_malformed_order_read_keeps_submission_and_recovers_without_second_post(self):
         replies = [io.BytesIO(json.dumps({'code': 0, 'data': {}}).encode()),
                    io.BytesIO(json.dumps({'code': 0, 'data': None}).encode())]

@@ -243,9 +243,15 @@ def cycle_sources(sources, *, min_equity, allowed_symbols):
             rows = batch_executed_entries(copier.db, rows, same_timestamp=True)
         for row in rows:
             events.append((json.loads(row[1])['updatedAt'], idx, row))
+    def pending_close(db):
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='copy_close_attempts'").fetchone():
+            return False
+        return bool(db.execute('SELECT 1 FROM copy_close_attempts a LEFT JOIN copied_signals s '
+                               'ON s.id=a.root_id WHERE s.id IS NULL LIMIT 1').fetchone())
     unresolved = any(
         copier.db.execute('SELECT 1 FROM copy_entry_children WHERE adopted=0 LIMIT 1').fetchone()
         or copier.db.execute('SELECT 1 FROM copy_exit_dispatch WHERE result IS NULL LIMIT 1').fetchone()
+        or pending_close(copier.db)
         for _, copier, _ in sources
     )
     if unavailable or unresolved:

@@ -372,6 +372,11 @@ class StrictBingXExecution(BingXExecution):
         if self.needs_reconciliation(signal_id):
             return False
         with sqlite3.connect(self.journal_path) as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='copy_close_attempts'").fetchone():
+                pending = db.execute('SELECT signal_id FROM copy_close_attempts WHERE root_id=? AND response IS NULL',
+                                     (signal_id,)).fetchall()
+                if any(self.has_submission(row[0]) and self.needs_reconciliation(row[0]) for row in pending):
+                    return False
             proof = db.execute('SELECT 1 FROM locally_exited_epochs WHERE epoch=? AND reason=?',
                                (epoch, 'confirmed_bot_protection_fill')).fetchone()
             remaining = db.execute('SELECT 1 FROM copied_positions WHERE epoch=?', (epoch,)).fetchone()
@@ -381,6 +386,45 @@ class StrictBingXExecution(BingXExecution):
         if self._positions(symbol):
             raise ReconciliationRequired('Position appeared after confirmed local exit; do not abandon close plan')
         return True
+
+    def _reduction_request(self, signal_id, symbol, side, quantity):
+        client_id = self.client_id(signal_id)
+        with sqlite3.connect(self.journal_path) as db:
+            saved = db.execute('SELECT parameters FROM bingx_submissions WHERE client_id=?', (client_id,)).fetchone()
+        if not saved:
+            raise ReconciliationRequired('Reduction lacks a saved exchange request')
+        params = json.loads(saved[0])
+        position = 'LONG' if side == 'SELL' else 'SHORT'
+        if (params.get('symbol') != symbol or params.get('side') != side or params.get('type') != 'MARKET'
+                or params.get('clientOrderId') != client_id or number(params.get('quantity'), positive=True) != quantity
+                or (params.get('positionSide') == 'BOTH' and params.get('reduceOnly') != 'true')
+                or (params.get('positionSide') != 'BOTH' and params.get('positionSide') != position)):
+            raise ReconciliationRequired('Reduction request is not the intended risk-reducing order')
+        return params
+
+    def reduction_rejection_receipt(self, signal_id, symbol, side, quantity):
+        if not self.has_submission(signal_id) or self.needs_reconciliation(signal_id):
+            return None
+        self._reduction_request(signal_id, symbol, side, quantity)
+        with sqlite3.connect(self.journal_path) as db:
+            row = db.execute('SELECT code FROM bingx_submission_errors WHERE client_id=?',
+                             (self.client_id(signal_id),)).fetchone()
+        return {'kind': 'definitive_api_rejection', 'code': row[0]} if row else None
+
+    def confirmed_reduction_quantity(self, signal_id, symbol, side, quantity, order):
+        params = self._reduction_request(signal_id, symbol, side, quantity)
+        from .bingx_account_stream import order_id
+        if (order.get('status') not in ('FILLED', 'CANCELLED', 'CANCELED', 'EXPIRED', 'FAILED')
+                or order.get('symbol') != symbol or order.get('side') != side
+                or order.get('type') != params['type'] or order.get('positionSide') != params['positionSide']
+                or order.get('clientOrderID', order.get('clientOrderId')) != params['clientOrderId']
+                or number(order.get('origQty'), positive=True) != quantity):
+            raise ReconciliationRequired('Reduction outcome is not confirmed terminal execution')
+        order_id(order.get('orderID', order.get('orderId')))
+        filled = number(order.get('executedQty'))
+        if not 0 <= filled <= quantity or (order.get('status') == 'FILLED' and filled != quantity):
+            raise ReconciliationRequired('Invalid terminal reduction quantity')
+        return filled
 
     def adopt_entry_children(self, signal_id):
         from .full_copy_contract import ExitOrder

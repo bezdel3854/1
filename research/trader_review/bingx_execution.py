@@ -281,6 +281,25 @@ class BingXExecution:
             raise ValueError("Order requires a signal ID, valid side and positive quantity")
 
         client_id = self.client_id(signal_id)
+        with sqlite3.connect(self.journal_path) as journal:
+            saved = journal.execute('SELECT parameters FROM bingx_submissions WHERE client_id=?', (client_id,)).fetchone()
+            rejected = journal.execute('SELECT code,message FROM bingx_submission_errors WHERE client_id=?', (client_id,)).fetchone()
+        if saved:
+            params = json.loads(saved[0])
+            expected_position = 'LONG' if (side == 'BUY') != reduce_only else 'SHORT'
+            if (params.get('symbol') != symbol or params.get('side') != side or params.get('type') != 'MARKET'
+                    or read_number(params.get('quantity'), positive=True) != quantity
+                    or params.get('clientOrderId') != client_id
+                    or (params.get('positionSide') == 'BOTH'
+                        and str(params.get('reduceOnly')).lower() != str(reduce_only).lower())
+                    or (params.get('positionSide') != 'BOTH' and params.get('positionSide') != expected_position)):
+                raise ValueError('Order parameters changed for an existing signal')
+            if rejected and not self.needs_reconciliation(signal_id):
+                raise ReconciliationRequired(f'Submission {client_id} rejected: BingX API code {rejected[0]}: '
+                                             f'{rejected[1]}; no automatic resubmission')
+            # Recovery is a read of the original request, independent of today's
+            # account mode, current source orders, or a fresh entry deadline.
+            return self._read_submitted_order(symbol, client_id)
         if not self.has_submission(signal_id):
             require_entry_deadline(deadline_ms)
         parameters = {
@@ -339,6 +358,9 @@ class BingXExecution:
                     journal.execute("INSERT OR REPLACE INTO bingx_submission_errors VALUES (?,?,?)",
                                     (client_id, error.code, error.message))
                 raise
+        return self._read_submitted_order(symbol, client_id)
+
+    def _read_submitted_order(self, symbol, client_id):
         try:
             return self.order(symbol, client_id)
         except BingXAPIError as error:
@@ -418,6 +440,9 @@ class HyperliquidBingXCopy:
                 '(id TEXT PRIMARY KEY, source_ms INTEGER NOT NULL, decided_ms INTEGER NOT NULL, '
                 'reason TEXT NOT NULL, observation TEXT NOT NULL)'
             )
+            db.execute('CREATE TABLE IF NOT EXISTS copy_close_attempts '
+                       '(root_id TEXT,sequence INTEGER,signal_id TEXT UNIQUE,before_qty TEXT,qty TEXT,response TEXT,'
+                       'PRIMARY KEY(root_id,sequence))')
         self.cutover_ms = db.execute("SELECT ms FROM copy_cutover WHERE id=1").fetchone()[0]
 
     def arm_add_once(self, now_ms):
@@ -463,6 +488,77 @@ class HyperliquidBingXCopy:
             self.record_expired_entry(observation, 'stale_entry' if age >= 0 else 'future_source_timestamp')
             return True
         return False
+
+    def continue_close(self, observation, plan, symbol):
+        """Close only the remaining planned risk; never replay a partial attempt."""
+        root, epoch = observation['orderId'], observation['positionId']
+        ratio, original_before, original_quantity = map(Decimal, plan)
+        target = original_before - original_quantity
+        if target < 0:
+            raise ReconciliationRequired('Close plan exceeds its original position')
+        row = self.db.execute('SELECT quantity FROM copied_positions WHERE epoch=?', (epoch,)).fetchone()
+        current = Decimal(row[0]) if row else Decimal(0)
+        attempt = self.db.execute('SELECT sequence,signal_id,before_qty,qty,response FROM copy_close_attempts '
+                                  'WHERE root_id=? ORDER BY sequence DESC LIMIT 1', (root,)).fetchone()
+        direction = 'LONG' if observation['side'] == 'SELL' else 'SHORT'
+        if attempt and attempt[4] is not None:
+            if current <= target:
+                self.execution.verify_position(symbol, direction, current, Decimal(0))
+                with self.db:
+                    self.db.execute('INSERT INTO copied_signals VALUES (?)', (root,))
+                return current
+            previous = json.loads(attempt[4])
+            if Decimal(previous.get('filled', '0')) <= 0 and current >= Decimal(attempt[2]):
+                raise ReconciliationRequired('Terminal close made no progress; inspect exchange before retrying')
+            sequence = attempt[0] + 1
+            signal, before, quantity = f'{root}:close-remainder:{sequence}', current, current - target
+            self.execution.verify_position(symbol, direction, current, quantity)
+            with self.db:
+                self.db.execute('INSERT INTO copy_close_attempts VALUES (?,?,?,?,?,NULL)',
+                                (root, sequence, signal, str(before), str(quantity)))
+            attempt = (sequence, signal, str(before), str(quantity), None)
+        if attempt is None:
+            if not self.execution.has_submission(root):
+                if current <= target:
+                    raise ReconciliationRequired('Unsent close lacks a verified completed-exit proof')
+                original_before, original_quantity = current, current - target
+            with self.db:
+                self.db.execute('INSERT INTO copy_close_attempts VALUES (?,?,?,?,?,NULL)',
+                                (root, 0, root, str(original_before), str(original_quantity)))
+            attempt = (0, root, str(original_before), str(original_quantity), None)
+        sequence, signal, before, quantity, _ = attempt
+        before, quantity = Decimal(before), Decimal(quantity)
+        if not self.execution.has_submission(signal):
+            if current < before:
+                with self.db:
+                    self.db.execute('UPDATE copy_close_attempts SET response=? WHERE root_id=? AND sequence=?',
+                                    (json.dumps({'kind': 'unsent_superseded', 'filled': '0'}), root, sequence))
+                raise ReconciliationRequired('Protection reduced an unsent close; recalculate remainder next cycle')
+            self.execution.verify_position(symbol, direction, current, quantity)
+        receipt = self.execution.reduction_rejection_receipt(signal, symbol, observation['side'], quantity)
+        if receipt is not None:
+            filled = Decimal(0)
+        else:
+            result = self.execution.submit(signal, symbol, observation['side'], quantity, reduce_only=True)
+            order = result.get('order', result)
+            filled = self.execution.confirmed_reduction_quantity(signal, symbol, observation['side'], quantity, order)
+            receipt = {'kind': 'exchange_execution', 'order': order}
+        remaining = current - filled
+        if filled < 0 or filled > quantity or remaining < 0:
+            raise ReconciliationRequired('Close execution conflicts with the managed position')
+        receipt['filled'] = str(filled)
+        with self.db:
+            self.db.execute('UPDATE copy_close_attempts SET response=? WHERE root_id=? AND sequence=?',
+                            (json.dumps(receipt, sort_keys=True), root, sequence))
+            if remaining:
+                self.db.execute('UPDATE copied_positions SET quantity=? WHERE epoch=?', (str(remaining), epoch))
+            else:
+                self.db.execute('DELETE FROM copied_positions WHERE epoch=?', (epoch,))
+            if remaining <= target:
+                self.db.execute('INSERT INTO copied_signals VALUES (?)', (root,))
+        if remaining > target:
+            raise ReconciliationRequired('Partial close committed; reconcile protection and close remaining risk next cycle')
+        return remaining
 
     def apply(self, observation, source_before, copy_ratio, market):
         """Return the resulting quantity once a fill is confirmed, or None for a skipped signal."""
@@ -549,6 +645,9 @@ class HyperliquidBingXCopy:
                     (signal_id, str(ratio), str(actual), str(quantity)),
                 )
         options = {'reduce_only': action == 'CLOSE'}
+        if action == 'CLOSE' and hasattr(self.execution, 'confirmed_reduction_quantity'):
+            plan = self.db.execute('SELECT ratio,before_qty,qty FROM copy_plans WHERE id=?', (signal_id,)).fetchone()
+            return self.continue_close(observation, plan, symbol)
         if action == 'OPEN':
             options['deadline_ms'] = int(observation['updatedAt']) + MAX_ENTRY_AGE_MS
         try:
