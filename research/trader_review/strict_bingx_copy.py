@@ -173,7 +173,7 @@ class StrictBingXExecution(BingXExecution):
     def verify_live_margin_budget(self, positions, quantity, leverage, price):
         if self.live_allocation is None and not self.use_account_equity:
             return
-        committed = sum((number(p['initialMargin'], positive=True) for p in positions), Decimal(0))
+        committed = sum((number(p.get('initialMargin'), positive=True) for p in positions), Decimal(0))
         order_margin = quantity * price / leverage
         if committed + order_margin > self.contract_capital():
             raise CopyBlocked('entry_exceeds_live_margin_allocation')

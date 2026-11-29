@@ -64,6 +64,72 @@ def balance_equity(balances, assets):
     return equity
 
 
+def read_number(value, *, positive=False):
+    try:
+        result = Decimal(str(value)) if not isinstance(value, bool) else Decimal('NaN')
+    except (InvalidOperation, TypeError, ValueError):
+        raise ValueError('Malformed BingX numeric field') from None
+    if not result.is_finite() or (positive and result <= 0):
+        raise ValueError('Malformed BingX numeric field')
+    return result
+
+
+def validate_read_data(path, data, symbol=None):
+    """Reject malformed successful reads before callers index their fields."""
+    if path in ('user/positions', 'quote/contracts'):
+        if not isinstance(data, list) or any(not isinstance(row, dict) for row in data):
+            raise ValueError('Malformed BingX list response')
+        for row in data:
+            if path == 'user/positions':
+                if read_number(row.get('positionAmt')):
+                    if (not isinstance(row.get('symbol'), str)
+                            or row.get('positionSide') not in ('LONG', 'SHORT', 'BOTH')):
+                        raise ValueError('Malformed BingX position')
+                    read_number(row.get('availableAmt'))
+            else:
+                if not isinstance(row.get('symbol'), str):
+                    raise ValueError('Malformed BingX contract')
+                if symbol and row['symbol'] != symbol:
+                    continue  # Other contracts' sizing fields are not used.
+                for key in ('quantityPrecision', 'pricePrecision'):
+                    value = row.get(key)
+                    if isinstance(value, bool) or not isinstance(value, (str, int)) or not str(value).isdigit():
+                        raise ValueError('Malformed BingX contract precision')
+                for key in ('tradeMinQuantity', 'tradeMinUSDT'):
+                    if read_number(row.get(key)) < 0:
+                        raise ValueError('Malformed BingX contract minimum')
+    elif path == 'quote/premiumIndex':
+        rows = data if isinstance(data, list) else [data]
+        if not rows or any(not isinstance(row, dict) for row in rows):
+            raise ValueError('Malformed BingX mark price response')
+        for row in rows:
+            if not isinstance(data, list) or not symbol or row.get('symbol') == symbol:
+                read_number(row.get('markPrice'), positive=True)
+        if isinstance(data, dict) and symbol and data.get('symbol', symbol) != symbol:
+            raise ValueError('BingX mark price differs from requested symbol')
+        if isinstance(data, list) and symbol and not any(row.get('symbol') == symbol for row in rows):
+            raise ValueError('BingX mark price missing for requested symbol')
+    elif path == 'trade/openOrders':
+        rows = data.get('orders') if isinstance(data, dict) else data
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            raise ValueError('Malformed BingX open orders response')
+    elif path in ('uid', 'positionSide/dual', 'trade/leverage', 'trade/marginType', 'quote/price', 'trade/order'):
+        if not isinstance(data, dict):
+            raise ValueError('Malformed BingX object response')
+        if path == 'quote/price':
+            if symbol and data.get('symbol', symbol) != symbol:
+                raise ValueError('BingX price differs from requested symbol')
+            read_number(data.get('price'), positive=True)
+        elif path == 'trade/order':
+            order = data.get('order', data)
+            if not isinstance(order, dict) or not isinstance(order.get('status'), str):
+                raise ValueError('Malformed BingX order response')
+            if ((order['status'] not in ('NEW', 'PENDING') or 'executedQty' in order)
+                    and read_number(order.get('executedQty')) < 0):
+                raise ValueError('Malformed BingX order execution')
+    return data
+
+
 class BingXExecution:
     def __init__(self, api_key, secret, journal_path, *, trading_enabled=False, environment='live'):
         if environment not in ('live', 'demo'):
@@ -147,7 +213,8 @@ class BingXExecution:
                 if private:
                     message = message.replace(private, "[REDACTED]")
             raise BingXAPIError(result["code"], message[:1000])
-        return result["data"]
+        data = result['data']
+        return validate_read_data(path, data, parameters.get('symbol')) if method == 'GET' else data
 
     def equity(self):
         balances = self._request("GET", "user/balance", version=3)
@@ -170,8 +237,8 @@ class BingXExecution:
         return self._request("GET", "trade/order", symbol=symbol, clientOrderId=client_id)
 
     def hedge_mode(self):
-        value = self._request("GET", "positionSide/dual", version=1)["dualSidePosition"]
-        if value not in (True, False, 'true', 'false'):
+        value = self._request("GET", "positionSide/dual", version=1).get('dualSidePosition')
+        if not (type(value) is bool or (isinstance(value, str) and value in ('true', 'false'))):
             raise ValueError("Unknown BingX position mode")
         return value is True or value == 'true'
 

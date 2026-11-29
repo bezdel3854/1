@@ -56,7 +56,7 @@ class DemoTests(unittest.TestCase):
         x=self.make(trading_enabled=True)
         for method,path in [('GET','user/positions'),('POST','trade/order'),
                             ('POST','trade/leverage'),('DELETE','trade/order')]:
-            response=io.BytesIO(json.dumps({'code':0,'data':{}}).encode())
+            response=io.BytesIO(json.dumps({'code':0,'data':[] if method == 'GET' else {}}).encode())
             with patch('research.trader_review.bingx_execution.urlopen',return_value=response) as request:
                 x._request(method,path,symbol='HYPE-USDT')
                 self.assertEqual(urlsplit(request.call_args.args[0].full_url).hostname,'open-api-vst.bingx.com')

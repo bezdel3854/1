@@ -15,6 +15,42 @@ from research.trader_review.bingx_execution import (
 
 
 class SubmissionRecoveryTests(unittest.TestCase):
+    def test_malformed_order_read_keeps_submission_and_recovers_without_second_post(self):
+        replies = [io.BytesIO(json.dumps({'code': 0, 'data': {}}).encode()),
+                   io.BytesIO(json.dumps({'code': 0, 'data': None}).encode())]
+        with patch('research.trader_review.bingx_execution.urlopen', side_effect=replies):
+            with self.assertRaises(ValueError):
+                self.execution.submit('malformed-read', 'BTC-USDT', 'BUY', Decimal('.001'))
+        self.assertTrue(self.execution.has_submission('malformed-read'))
+        with patch.object(self.execution, '_request', return_value={'status': 'FILLED', 'executedQty': '.001'}) as api:
+            self.execution.submit('malformed-read', 'BTC-USDT', 'BUY', Decimal('.001'))
+        self.assertEqual(api.call_count, 1)
+        self.assertEqual(api.call_args.args, ('GET', 'trade/order'))
+
+    def test_success_envelope_does_not_certify_malformed_read_payloads(self):
+        cases = [('user/positions', None), ('user/positions', [{}]),
+                 ('user/positions', [{'positionAmt': 'NaN'}]),
+                 ('quote/contracts', None), ('quote/contracts', [{}]),
+                 ('quote/price', {}), ('quote/price', {'price': 'NaN'}),
+                 ('quote/premiumIndex', []), ('trade/order', {'order': None}),
+                 ('trade/order', {'order': {}}), ('trade/leverage', None),
+                 ('uid', None), ('trade/openOrders', {'orders': [None]})]
+        for path, data in cases:
+            with self.subTest(path=path, data=data):
+                reply = io.BytesIO(json.dumps({'code': 0, 'data': data}).encode())
+                with patch('research.trader_review.bingx_execution.urlopen', return_value=reply):
+                    with self.assertRaises(ValueError):
+                        self.execution._request('GET', path)
+
+    def test_integer_position_mode_is_not_misread_as_one_way(self):
+        self.mode_patch.stop()
+        for value in (0, 1, None, [], {}):
+            with self.subTest(value=value), patch.object(self.execution, '_request',
+                    return_value={'dualSidePosition': value}):
+                with self.assertRaises(ValueError):
+                    self.execution.hedge_mode()
+        self.mode_patch.start()
+
     def test_invalid_or_ambiguous_balance_is_recoverable_and_never_used_for_sizing(self):
         for rows in [None, {}, [], [None], [{'asset': 'BTC', 'equity': '100'}],
                      [{'asset': 'USDT'}], [{'asset': 'USDT', 'equity': 'NaN'}],
