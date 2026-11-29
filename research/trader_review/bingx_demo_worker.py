@@ -102,7 +102,7 @@ class BingXDemoExecution(StrictBingXExecution):
         return dict(type='LIMIT', timeInForce='FOK', price=format(price, 'f'))
 
     def check_entry_result(self, signal_id, symbol, order):
-        client_id = hashlib.sha256(signal_id.encode()).hexdigest()[:40]
+        client_id = self.client_id(signal_id)
         with sqlite3.connect(self.journal_path) as db:
             params = json.loads(db.execute('SELECT parameters FROM bingx_submissions WHERE client_id=?',
                                            (client_id,)).fetchone()[0])

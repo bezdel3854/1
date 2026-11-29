@@ -225,6 +225,13 @@ class ImmediateProtectionTests(unittest.TestCase):
 
     def test_partial_cancelled_entry_is_not_classified_as_zero_execution(self):
         self.cancel_parent = {'executedQty': '.100'}
+        # A position differing from the terminal execution remains fenced.
+        original = self.request
+        def mismatched(method, path, **kwargs):
+            if path == 'user/positions' and self.position_qty:
+                return [dict(symbol='BTC-USDT', positionSide='LONG', positionAmt='.200', availableAmt='.200')]
+            return original(method, path, **kwargs)
+        self.x._request = mismatched
         with self.assertRaises(ReconciliationRequired):
             self.copy.apply(self.event, D('0'), D('.085'), self.market)
         self.assertEqual(self.db.execute('SELECT count(*) FROM copy_skips').fetchone(), (0,))
@@ -251,7 +258,7 @@ class ImmediateProtectionTests(unittest.TestCase):
         self.assertEqual(self.db.execute('SELECT count(*) FROM copy_zero_entries').fetchone(), (1,))
         self.assertEqual(self.db.execute('SELECT count(*) FROM copy_skips').fetchone(), (0,))
         restarted = StrictBingXExecution('test-key', 'test-secret', self.case.path, trading_enabled=True,
-            source_client=None, source_address='public', expected_uid='123')
+            source_client=None, source_address='public-test-address', expected_uid='123')
         restarted._request, restarted.hedge_mode = self.request, lambda: False
         self.copy.execution = restarted
         with self.assertRaisesRegex(ReconciliationRequired, 'journal not committed'):
@@ -285,7 +292,7 @@ class ImmediateProtectionTests(unittest.TestCase):
         self.db.commit()
         self.x.submit('entry', 'BTC-USDT', 'BUY', D('.850'), deadline_ms=self.case.deadline)
         restarted = StrictBingXExecution('test-key', 'test-secret', self.case.path, trading_enabled=True,
-            source_client=None, source_address='public', expected_uid='123')
+            source_client=None, source_address='public-test-address', expected_uid='123')
         restarted._request, restarted.hedge_mode = self.request, lambda: False
         restarted.set_context(self.event, D('0'), D('.085'))
         self.x, self.copy.execution = restarted, restarted

@@ -557,7 +557,7 @@ class StrictExecutionTests(unittest.TestCase):
     def test_definitive_rejection_clears_reservation_but_ambiguous_post_keeps_fence(self):
         for rejected in (True, False):
             with self.subTest(rejected=rejected):
-                client_id = hashlib.sha256(b'entry').hexdigest()[:40]
+                client_id = self.x.client_id('entry')
                 with sqlite3.connect(self.path) as db:
                     db.execute('DELETE FROM bingx_submission_errors')
                     db.execute('INSERT OR REPLACE INTO bingx_submissions VALUES (?,?)', (client_id, '{}'))

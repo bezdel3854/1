@@ -22,6 +22,19 @@ def source_signature(account):
                   for p in account.get('assetPositions', []))
 
 
+def terminal_entry_signature(order):
+    """Compare immutable execution facts, ignoring optional response metadata."""
+    from .bingx_account_stream import order_id
+    status = order.get('status')
+    if status == 'CANCELLED':
+        status = 'CANCELED'
+    return (order_id(order.get('orderID', order.get('orderId'))),
+            order.get('clientOrderID', order.get('clientOrderId')),
+            order.get('symbol'), order.get('side'), order.get('type'),
+            order.get('positionSide'), status,
+            number(order.get('origQty'), positive=True), number(order.get('executedQty')))
+
+
 def source_snapshot(client, address):
     started = time.time_ns() // 1_000_000
     def pair(pool):
@@ -75,6 +88,8 @@ class StrictBingXExecution(BingXExecution):
                        '(signal_id TEXT PRIMARY KEY, epoch TEXT, symbol TEXT, quantity TEXT, '
                        'before_ids TEXT, contract TEXT, adopted INTEGER DEFAULT 0)')
             db.execute('CREATE TABLE IF NOT EXISTS copy_zero_entries '
+                       '(signal_id TEXT PRIMARY KEY,response TEXT NOT NULL,checked_ms INTEGER NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS copy_partial_entries '
                        '(signal_id TEXT PRIMARY KEY,response TEXT NOT NULL,checked_ms INTEGER NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS copy_exit_fills '
                        '(order_id TEXT PRIMARY KEY, executed_qty TEXT)')
@@ -165,7 +180,15 @@ class StrictBingXExecution(BingXExecution):
             raise CopyBlocked('entry_exceeds_live_margin_allocation')
 
     def entry_brackets(self, contract):
-        return contract.entry_brackets(require_pair=False)
+        try:
+            return contract.entry_brackets(require_pair=False)
+        except CopyBlocked as error:
+            if str(error) != 'entry_requires_single_full_position_market_sl_and_tp':
+                raise
+            # Ladders and limit exits cannot be attached atomically by this API.
+            # Keep their exact order types and place them through the durable
+            # exit dispatcher after the entry has been confirmed.
+            return {}
 
     def entry_price_parameters(self, side, source_price, rules):
         deviation = number(rules['price'], positive=True) / source_price - 1
@@ -177,7 +200,7 @@ class StrictBingXExecution(BingXExecution):
     def opening_parameters(self, signal_id, symbol, side, quantity, deadline_ms):
         with sqlite3.connect(self.journal_path) as db:
             saved = db.execute('SELECT parameters FROM bingx_submissions WHERE client_id=?',
-                               (hashlib.sha256(signal_id.encode()).hexdigest()[:40],)).fetchone()
+                               (self.client_id(signal_id),)).fetchone()
         if saved:
             # An ambiguous/successful old submission is reconciled, never
             # rewritten using newer source stops and never sent twice.
@@ -272,44 +295,77 @@ class StrictBingXExecution(BingXExecution):
         return result
 
     def check_entry_result(self, signal_id, symbol, order):
-        """Release only an exchange-confirmed terminal entry with no execution."""
+        """Certify terminal zero/partial execution without replaying its remainder."""
         if order.get('status') not in ('CANCELLED', 'CANCELED', 'EXPIRED', 'FAILED'):
             return
-        if 'executedQty' not in order or number(order['executedQty']) != 0:
-            return  # Partial / unknown executions remain fenced for reconciliation.
+        if 'executedQty' not in order:
+            return
+        filled = number(order['executedQty'])
+        if filled < 0:
+            raise ReconciliationRequired('Invalid terminal entry execution')
         from .bingx_account_stream import order_id
         try:
             order_id(order.get('orderID', order.get('orderId')))
         except ValueError:
-            raise ReconciliationRequired('Zero-fill entry lacks exchange identity') from None
-        client_id = hashlib.sha256(signal_id.encode()).hexdigest()[:40]
+            raise ReconciliationRequired('Terminal entry lacks exchange identity') from None
+        client_id = self.client_id(signal_id)
         with sqlite3.connect(self.journal_path) as db:
             saved = db.execute('SELECT parameters FROM bingx_submissions WHERE client_id=?', (client_id,)).fetchone()
             child = db.execute('SELECT quantity,before_ids,contract FROM copy_entry_children WHERE signal_id=?',
                                (signal_id,)).fetchone()
             if not saved or not child:
-                raise ReconciliationRequired('Zero-fill entry lacks immutable preparation metadata')
+                raise ReconciliationRequired('Terminal entry lacks immutable preparation metadata')
             params = json.loads(saved[0])
             if (order.get('symbol') != symbol or order.get('side') != params['side']
                     or order.get('type') != params['type']
                     or order.get('positionSide') != params['positionSide']
                     or order.get('clientOrderID', order.get('clientOrderId')) != client_id
                     or number(order.get('origQty'), positive=True) != number(params['quantity'], positive=True)):
-                raise ReconciliationRequired('Zero-fill entry response differs from saved request')
+                raise ReconciliationRequired('Terminal entry response differs from saved request')
+            if filled:
+                prior = db.execute('SELECT response FROM copy_partial_entries WHERE signal_id=?', (signal_id,)).fetchone()
+                if prior:
+                    if terminal_entry_signature(json.loads(prior[0])) != terminal_entry_signature(order):
+                        raise ReconciliationRequired('Terminal entry receipt changed after confirmation')
+                    return
             before = number(json.loads(child[2])['target_quantity']) - number(child[0], positive=True)
             before_ids = set(json.loads(child[1]))
             positions = self._positions(symbol)
             side = 'LONG' if params['side'] == 'BUY' else 'SHORT'
-            if (before < 0 or sum((abs(number(p['positionAmt'])) for p in positions), Decimal(0)) != before
+            if (filled > number(child[0], positive=True) or before < 0
+                    or sum((abs(number(p['positionAmt'])) for p in positions), Decimal(0)) != before + filled
                     or any(p.get('positionSide') != side for p in positions)
-                    or any(str(o.get('orderID', o.get('orderId'))) not in before_ids
-                           for o in self._orders(symbol))):
-                raise ReconciliationRequired('Zero-fill entry changed exposure or left unexpected protection')
+                    or (not filled and any(str(o.get('orderID', o.get('orderId'))) not in before_ids
+                           for o in self._orders(symbol)))):
+                raise ReconciliationRequired('Terminal entry changed exposure or left unexpected protection')
+            if filled:
+                if filled >= number(child[0], positive=True):
+                    raise ReconciliationRequired('Terminal entry must have a strictly partial execution')
+                payload = json.dumps(order, sort_keys=True)
+                prior = db.execute('SELECT response FROM copy_partial_entries WHERE signal_id=?', (signal_id,)).fetchone()
+                if prior and terminal_entry_signature(json.loads(prior[0])) != terminal_entry_signature(order):
+                    raise ReconciliationRequired('Terminal entry receipt changed after confirmation')
+                db.execute('INSERT OR IGNORE INTO copy_partial_entries VALUES (?,?,?)',
+                           (signal_id, payload, time.time_ns() // 1_000_000))
+                return
             db.execute('INSERT OR REPLACE INTO copy_zero_entries VALUES (?,?,?)',
                        (signal_id, json.dumps(order, sort_keys=True), time.time_ns() // 1_000_000))
             db.execute('UPDATE copy_entry_children SET adopted=1 WHERE signal_id=?', (signal_id,))
         raise EntryUnfilled('Exchange confirmed terminal entry with zero execution',
                             reason='entry_cancelled_without_execution')
+
+    def confirmed_partial_quantity(self, signal_id, order, requested):
+        with sqlite3.connect(self.journal_path) as db:
+            row = db.execute('SELECT response FROM copy_partial_entries WHERE signal_id=?', (signal_id,)).fetchone()
+        if not row or terminal_entry_signature(json.loads(row[0])) != terminal_entry_signature(order):
+            raise ReconciliationRequired('Terminal execution lacks an immutable verified receipt')
+        filled = number(order.get('executedQty'), positive=True)
+        if filled >= requested:
+            raise ReconciliationRequired('Invalid partial execution quantity')
+        return filled
+
+    def commit_partial_ratio(self, db, epoch, ratio):
+        db.execute('UPDATE copy_contracts SET ratio=? WHERE epoch=?', (str(ratio), epoch))
 
     def adopt_entry_children(self, signal_id):
         from .full_copy_contract import ExitOrder
@@ -319,25 +375,45 @@ class StrictBingXExecution(BingXExecution):
             if not row or row[-1]:
                 return
             epoch, symbol, quantity, before_json, contract_json, _ = row
-            parent_id = hashlib.sha256(signal_id.encode()).hexdigest()[:40]
+            parent_id = self.client_id(signal_id)
             parent = self.order(symbol, parent_id)
             parent = parent.get('order', parent)
-            if parent.get('status') != 'FILLED' or number(parent.get('executedQty')) != number(quantity):
+            partial = db.execute('SELECT response FROM copy_partial_entries WHERE signal_id=?', (signal_id,)).fetchone()
+            partial = bool(partial and terminal_entry_signature(json.loads(partial[0])) == terminal_entry_signature(parent))
+            if not partial and (parent.get('status') != 'FILLED' or number(parent.get('executedQty')) != number(quantity)):
                 raise ReconciliationRequired('Entry is not fully confirmed; protection adoption blocked')
             before_ids = set(json.loads(before_json))
             new_orders = [o for o in self._orders(symbol)
                           if str(o.get('orderID', o.get('orderId'))) not in before_ids]
             contract = json.loads(contract_json)
+            if partial:
+                # The unfilled remainder is terminal, never resubmitted. Build
+                # protection for the actual new exposure, rounding down only.
+                from .full_copy_contract import scaled_quantity
+                old_total = number(contract['target_quantity'], positive=True)
+                new_total = old_total - number(quantity) + number(parent['executedQty'], positive=True)
+                rules = self._rules(symbol)
+                for spec in contract['exits']:
+                    spec['quantity'] = str(new_total if spec['full_position'] else scaled_quantity(
+                        spec['quantity'], new_total / old_total, rules['quantity_step'],
+                        rules['minimum_quantity'], rules['minimum_notional'], rules['price']))
+                contract['target_quantity'] = str(new_total)
+                # Attached orders must first be proved and adopted below; a
+                # source with no surviving attachments uses detached dispatch.
+                already_owned = {o['order_id'] for o in self._owned(db, epoch).values()}
+                if not any(str(o.get('orderID', o.get('orderId'))) not in already_owned for o in new_orders):
+                    contract['entry_brackets_attached'] = False
             if not contract.get('entry_brackets_attached', True):
                 if not contract['exits']:
                     if new_orders:
                         raise ReconciliationRequired('Unprotected source entry left unexpected target orders')
                     db.execute('UPDATE copy_entry_children SET adopted=1 WHERE signal_id=?', (signal_id,))
                     return
-                if self.environment != 'demo':
-                    raise CopyBlocked('detached_initial_protection_is_demo_only')
-                if new_orders:
-                    raise ReconciliationRequired('Unexpected demo orders during initial protection setup')
+                owned_ids = {o['order_id'] for o in self._owned(db, epoch).values()}
+                if any(str(o.get('orderID', o.get('orderId'))) not in owned_ids for o in new_orders):
+                    raise ReconciliationRequired('Unexpected orders during initial protection setup')
+                if db.execute('SELECT 1 FROM copy_exit_dispatch WHERE result IS NULL LIMIT 1').fetchone():
+                    raise ReconciliationRequired('Pending initial protection requires read-only recovery')
                 hedge = self.hedge_mode()
                 specs = tuple(ExitOrder(**raw) for raw in contract['exits'])
                 from .full_copy_contract import CopyContract
@@ -347,7 +423,7 @@ class StrictBingXExecution(BingXExecution):
                     if self._dispatch_exit(db, epoch, change, symbol):
                         break  # Reconcile the fill against the copied position next cycle.
                 db.execute('UPDATE copy_entry_children SET adopted=1 WHERE signal_id=?', (signal_id,))
-                print(json.dumps({'copy_mode':'demo','source_exit_orders':len(contract['exits']),
+                print(json.dumps({'copy_mode':self.environment,'source_exit_orders':len(contract['exits']),
                                   'invented_protection':False}), flush=True)
                 return
             if len(new_orders) != len(contract['exits']):
@@ -360,6 +436,11 @@ class StrictBingXExecution(BingXExecution):
                 spec = ExitOrder(**{**raw, 'quantity': quantity})
                 params = spec.bingx(symbol, hedge=hedge)
                 matches = [o for o in new_orders if self._matches(o, params)]
+                if not matches and partial:
+                    # Exchanges can size attached children to the executed
+                    # amount instead of the original entry request.
+                    params = ExitOrder(**raw).bingx(symbol, hedge=hedge)
+                    matches = [o for o in new_orders if self._matches(o, params)]
                 if len(matches) != 1:
                     raise ReconciliationRequired('Entry SL/TP not confirmed uniquely on exchange')
                 oid = str(matches[0].get('orderID', matches[0].get('orderId', '')))
@@ -371,6 +452,14 @@ class StrictBingXExecution(BingXExecution):
                     canonical += '#'+oid
                 db.execute('INSERT OR IGNORE INTO copy_exit_orders VALUES (?,?,?,?)',
                            (epoch, canonical, oid, json.dumps(params, sort_keys=True)))
+            if partial:
+                from .full_copy_contract import CopyContract
+                current = CopyContract(**{**{k:v for k,v in contract.items()
+                                            if k != 'entry_brackets_attached'},
+                                          'exits': tuple(ExitOrder(**raw) for raw in contract['exits'])})
+                for change in exit_sync_plan(current, self._owned(db, epoch), hedge=hedge):
+                    if self._dispatch_exit(db, epoch, change, symbol):
+                        break
             db.execute('UPDATE copy_entry_children SET adopted=1 WHERE signal_id=?', (signal_id,))
 
     def _recover_entry_children(self, parent, symbol, before_ids, active):
@@ -439,7 +528,20 @@ class StrictBingXExecution(BingXExecution):
                     self._recover_cancellation(db, dispatch_id, epoch, change)
                     continue
                 if not oid:
-                    raise ReconciliationRequired('Ambiguous protection operation; inspect exchange before resuming')
+                    client_id = change.get('recovery_client_id')
+                    if change['action'] != 'create' or not client_id:
+                        raise ReconciliationRequired('Ambiguous protection operation; inspect exchange before resuming')
+                    response = self._request('GET', 'trade/order', symbol=change['parameters']['symbol'],
+                                             clientOrderId=client_id)
+                    order = response.get('order', response)
+                    oid = str(order.get('orderID', order.get('orderId', '')))
+                    if (not oid.isdigit() or oid == '0'
+                            or order.get('clientOrderID', order.get('clientOrderId')) != client_id):
+                        raise ReconciliationRequired('Ambiguous protection: recovery lacks matching client identity')
+                    db.execute('INSERT INTO copy_exit_receipts VALUES (?,?,?)',
+                               (dispatch_id, oid, json.dumps(response)))
+                    db.commit()
+                    result = json.dumps(response)
                 self._confirm_exit(db, dispatch_id, epoch, change, oid, json.loads(result))
             if db.execute('SELECT 1 FROM copy_entry_children WHERE adopted=0 LIMIT 1').fetchone():
                 raise ReconciliationRequired('Unadopted entry protection; reconcile parent and children before resuming')
@@ -600,6 +702,13 @@ class StrictBingXExecution(BingXExecution):
         cursor = db.execute('INSERT INTO copy_exit_dispatch(epoch,source_id,action,payload) VALUES (?,?,?,?)',
                             (epoch, change['source_id'], change['action'], payload))
         dispatch_id = cursor.lastrowid
+        # BingX documents clientOrderId only for MARKET and LIMIT. Conditional
+        # orders must not be sent an unsupported recovery parameter.
+        if change['action'] == 'create' and change['parameters']['type'] == 'LIMIT':
+            change = {**change, 'recovery_client_id': hashlib.sha256(
+                f'exit:{self.source_address.lower()}:{epoch}:{dispatch_id}'.encode()).hexdigest()[:40]}
+            db.execute('UPDATE copy_exit_dispatch SET payload=? WHERE id=?',
+                       (json.dumps(change, sort_keys=True), dispatch_id))
         db.commit()  # uncertainty fence must exist BEFORE the request
         action = change['action']
         if action == 'cancel':
@@ -617,7 +726,9 @@ class StrictBingXExecution(BingXExecution):
                     cancelOrderId=change['order_id'], cancelReplaceMode='STOP_ON_FAILURE', **params)
                 oid = self._replacement_id(result, change['order_id'])
             else:
-                result = self._request('POST', 'trade/order', **params)
+                recovery = ({'clientOrderId': change['recovery_client_id']}
+                            if 'recovery_client_id' in change else {})
+                result = self._request('POST', 'trade/order', **recovery, **params)
                 result_order = result.get('order', result)
                 oid = str(result_order.get('orderID', result_order.get('orderId', '')))
             if not oid.isdigit() or oid == '0':

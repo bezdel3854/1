@@ -155,15 +155,28 @@ class BingXExecution:
             raise ValueError("Unknown BingX position mode")
         return value is True or value == 'true'
 
+    def client_id(self, signal_id):
+        legacy = hashlib.sha256(signal_id.encode()).hexdigest()[:40]
+        source = getattr(self, 'source_address', None)
+        if not source:
+            return legacy
+        # Different followed wallets can be counterparties to the same public
+        # trade. Their time/coin/tid signal IDs must not share a BingX client ID.
+        # Previously sent orders retain their original ID for reconciliation.
+        with sqlite3.connect(self.journal_path) as db:
+            if db.execute('SELECT 1 FROM bingx_submissions WHERE client_id=?', (legacy,)).fetchone():
+                return legacy
+        return hashlib.sha256(f'{self.environment}:{source.lower()}:{signal_id}'.encode()).hexdigest()[:40]
+
     def has_submission(self, signal_id):
-        client_id = hashlib.sha256(signal_id.encode()).hexdigest()[:40]
+        client_id = self.client_id(signal_id)
         with sqlite3.connect(self.journal_path) as journal:
             return bool(journal.execute(
                 'SELECT 1 FROM bingx_submissions WHERE client_id=?', (client_id,)
             ).fetchone())
 
     def needs_reconciliation(self, signal_id):
-        client_id = hashlib.sha256(signal_id.encode()).hexdigest()[:40]
+        client_id = self.client_id(signal_id)
         with sqlite3.connect(self.journal_path) as journal:
             row = journal.execute('SELECT e.code FROM bingx_submissions s LEFT JOIN '
                                   'bingx_submission_errors e ON e.client_id=s.client_id '
@@ -180,7 +193,7 @@ class BingXExecution:
         if not signal_id or side not in {"BUY", "SELL"} or not quantity.is_finite() or quantity <= 0:
             raise ValueError("Order requires a signal ID, valid side and positive quantity")
 
-        client_id = hashlib.sha256(signal_id.encode()).hexdigest()[:40]
+        client_id = self.client_id(signal_id)
         if not self.has_submission(signal_id):
             require_entry_deadline(deadline_ms)
         parameters = {
@@ -453,9 +466,17 @@ class HyperliquidBingXCopy:
             self.record_expired_entry(observation, error.reason)
             return None
         order = result.get("order", result)
+        partial_entry = False
         if order["status"] != "FILLED" or Decimal(str(order["executedQty"])) != quantity:
-            raise RuntimeError("BingX order requires reconciliation before processing more signals")
+            if (action == 'OPEN' and order.get('status') in ('CANCELLED', 'CANCELED', 'EXPIRED', 'FAILED')
+                    and hasattr(self.execution, 'confirmed_partial_quantity')):
+                quantity = self.execution.confirmed_partial_quantity(signal_id, order, quantity)
+                partial_entry = True
+            else:
+                raise RuntimeError("BingX order requires reconciliation before processing more signals")
         remaining = actual - quantity if action == "CLOSE" else actual + quantity
+        if partial_entry:
+            ratio = remaining / (source_before + source_quantity)
         with self.db:
             if remaining:
                 self.db.execute(
@@ -465,5 +486,7 @@ class HyperliquidBingXCopy:
             else:
                 self.db.execute("DELETE FROM copied_positions WHERE epoch=?", (epoch,))
             self.db.execute("INSERT INTO copied_signals VALUES (?)", (signal_id,))
+            if partial_entry:
+                self.execution.commit_partial_ratio(self.db, epoch, ratio)
         return remaining
 
