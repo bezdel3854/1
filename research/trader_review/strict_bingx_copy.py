@@ -540,7 +540,7 @@ class StrictBingXExecution(BingXExecution):
                 continue
             response = self._request('GET', 'trade/order', symbol=symbol, orderId=oid)
             order = response.get('order', response)
-            if (str(order.get('orderID', order.get('orderId'))) != oid
+            if (not self._protective_identity(order, oid)
                     or order.get('symbol') != symbol
                     or order.get('status') not in ('FILLED', 'CANCELLED', 'CANCELED', 'EXPIRED', 'FAILED')
                     or 'executedQty' not in order
@@ -702,26 +702,9 @@ class StrictBingXExecution(BingXExecution):
             result = self._request('GET', 'trade/order', symbol=symbol, orderId=oid)
             result = result.get('order', result)
             params = json.loads(payload)
-            if (str(result.get('orderId', result.get('orderID'))) != oid
+            if (not self._protective_identity(result, oid)
                     or result.get('symbol') != symbol or result.get('side') != params['side']
                     or 'executedQty' not in result):
-                print(json.dumps({'copy_status': 'protection_receipt_mismatch',
-                    'expected': {'order_id': oid, 'symbol': symbol, 'side': params['side']},
-                    'actual': {k: str(result[k])[:160] for k in
-                        ('orderId', 'orderID', 'symbol', 'side', 'status', 'executedQty',
-                         'origQty', 'quantity', 'type', 'positionSide', 'triggerOrderId',
-                         'mainOrderId', 'positionID', 'stopPrice', 'workingType') if k in result},
-                    'fields': sorted(str(k)[:60] for k in result)[:40]}, sort_keys=True), flush=True)
-                with sqlite3.connect(self.event_journal_path) as events:
-                    ids = (oid, str(result.get('orderId', result.get('orderID'))))
-                    for event_row in events.execute('SELECT order_id,parent_id,payload FROM copy_exchange_links '
-                                                   'WHERE order_id IN (?,?) OR parent_id IN (?,?)', ids + ids):
-                        event = json.loads(event_row[2]).get('o', {})
-                        print(json.dumps({'copy_status': 'protection_link_diagnostic',
-                            'order_id': event_row[0], 'parent_id': event_row[1],
-                            'event': {k: str(v)[:160] for k,v in event.items()
-                                      if k not in ('c',)},
-                            'fields': sorted(event)}, sort_keys=True), flush=True)
                 raise ReconciliationRequired('Protective order identity or fill fields differ from owned order')
             filled = number(result['executedQty'])
             old = db.execute('SELECT executed_qty FROM copy_exit_fills WHERE order_id=?', (oid,)).fetchone()
@@ -763,6 +746,28 @@ class StrictBingXExecution(BingXExecution):
                 target_db.execute('DELETE FROM copied_positions WHERE epoch=?', (epoch,))
 
     @staticmethod
+    def _protective_identity(order, owned_id):
+        """BingX gives a triggered conditional order a new execution ID.
+
+        Accept that ID only through the signed response's exact triggerOrderId.
+        Matching symbol/size alone never establishes order ownership.
+        Keep fill accounting keyed by the original owned trigger ID.
+        """
+        from .bingx_account_stream import order_id
+        try:
+            actual = order_id(order.get('orderID', order.get('orderId')))
+            owned = order_id(owned_id)
+            if actual == owned:
+                return True
+            trigger = order_id(order.get('triggerOrderId'))
+        except ValueError:
+            return False
+        return (trigger == owned
+                and order.get('type') in ('STOP', 'STOP_MARKET', 'TAKE_PROFIT', 'TAKE_PROFIT_MARKET')
+                and order.get('status') in ('FILLED', 'PARTIALLYFILLED', 'PARTIALLY_FILLED',
+                                            'CANCELLED', 'CANCELED', 'EXPIRED', 'FAILED'))
+
+    @staticmethod
     def _matches(order, parameters):
         for key in ('symbol', 'side', 'positionSide', 'type'):
             if order.get(key) != parameters.get(key):
@@ -792,7 +797,7 @@ class StrictBingXExecution(BingXExecution):
             # any DELETE. Otherwise a transient GET failure can freeze syncing.
             response = self._request('GET', 'trade/order', symbol=symbol, orderId=change['order_id'])
             existing = response.get('order', response)
-            if (str(existing.get('orderID', existing.get('orderId'))) != change['order_id']
+            if (not self._protective_identity(existing, change['order_id'])
                     or existing.get('symbol') != symbol):
                 raise ReconciliationRequired('Cancellation preflight order identity differs')
         payload = json.dumps(change, sort_keys=True)
@@ -852,7 +857,7 @@ class StrictBingXExecution(BingXExecution):
             raise ReconciliationRequired('Cancellation lacks owned order metadata')
         params = json.loads(owned[0])
         filled = number(order.get('executedQty'))
-        if (str(order.get('orderId', order.get('orderID'))) != change['order_id']
+        if (not self._protective_identity(order, change['order_id'])
                 or order.get('symbol') != symbol
                 or order.get('status') not in ('FILLED', 'CANCELLED', 'CANCELED', 'EXPIRED', 'FAILED')
                 or not 0 <= filled <= number(params['quantity'], positive=True)
@@ -882,7 +887,7 @@ class StrictBingXExecution(BingXExecution):
             terminal = response.get('order', response)
             executed = number(terminal.get('executedQty'))
             requested = number(params['quantity'], positive=True)
-            if (str(terminal.get('orderId', terminal.get('orderID'))) == oid
+            if (self._protective_identity(terminal, oid)
                     and self._matches(terminal, params)
                     and ((terminal.get('status') == 'FILLED' and executed == requested)
                          or (terminal.get('status') in ('CANCELLED', 'CANCELED', 'EXPIRED', 'FAILED')

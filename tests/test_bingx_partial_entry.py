@@ -136,6 +136,9 @@ class TerminalEntryTests(unittest.TestCase):
                 return {'order': next(o for o in self.orders.values()
                                       if o.get('clientOrderId') == kw['clientOrderId'])}
             return {'order': self.orders[kw['orderId']]}
+        if path == 'trade/order' and method == 'DELETE':
+            self.orders[kw['orderId']]['status'] = 'CANCELLED'
+            return {}
         if path == 'trade/cancelReplace':
             old = self.orders[kw['cancelOrderId']]
             old['status'] = 'CANCELLED'
@@ -283,6 +286,50 @@ class TerminalEntryTests(unittest.TestCase):
         self.assertEqual(self.close_posts(), [])
         self.assertEqual(self.apply_close(close), D(0))
         self.assertEqual([D(o['quantity']) for o in self.close_posts()], [D('.650')])
+
+    def test_triggered_stop_new_execution_id_closes_journal_once_without_new_order(self):
+        self.status, self.execution, self.keep_attachments = 'FILLED', D('.850'), True
+        self.apply()
+        stop_id, stop = next((i,o) for i,o in self.orders.items() if o['type'] == 'STOP_MARKET')
+        stop.update(orderId='9000000000000000002', triggerOrderId=stop_id,
+                    status='FILLED', executedQty='.850')
+        self.position = D(0)
+        self.x.synchronize_exits(self.db)
+        self.assertEqual(self.db.execute('SELECT count(*) FROM copied_positions').fetchone(), (0,))
+        self.assertEqual(self.db.execute('SELECT executed_qty FROM copy_exit_fills WHERE order_id=?', (stop_id,)).fetchone(), ('0.850',))
+        self.x.synchronize_exits(self.db)
+        self.assertEqual(self.close_posts(), [])
+        self.assertEqual(self.entry_posts(), 1)
+
+    def test_protection_identity_requires_exact_valid_trigger_link_and_conditional_type(self):
+        for trigger, kind, status in [('123', 'STOP_MARKET', 'FILLED'),
+                                      (None, 'STOP_MARKET', 'FILLED'),
+                                      (1.0, 'STOP_MARKET', 'FILLED'),
+                                      ('1', 'MARKET', 'FILLED'),
+                                      ('1', 'STOP_MARKET', 'NEW')]:
+            with self.subTest(trigger=trigger, kind=kind, status=status):
+                self.assertFalse(self.x._protective_identity(dict(orderId='2', triggerOrderId=trigger,
+                    type=kind, status=status), '1'))
+        self.assertTrue(self.x._protective_identity(dict(orderId='2', triggerOrderId='1',
+            type='STOP_MARKET', status='FILLED'), '1'))
+
+    def test_triggered_partial_protection_is_not_counted_twice_and_later_finishes(self):
+        from research.trader_review.full_copy_contract import CopyBlocked
+        self.status, self.execution, self.keep_attachments = 'FILLED', D('.850'), True
+        self.apply()
+        stop_id, stop = next((i,o) for i,o in self.orders.items() if o['type'] == 'STOP_MARKET')
+        stop.update(orderId='9000000000000000002', triggerOrderId=stop_id,
+                    status='PARTIALLYFILLED', executedQty='.450')
+        self.position = D('.400')
+        self.x._contract = Mock(side_effect=CopyBlocked('source_snapshot_changed'))
+        for _ in range(2):
+            self.x.synchronize_exits(self.db)
+            self.assertEqual(D(self.db.execute('SELECT quantity FROM copied_positions').fetchone()[0]), D('.400'))
+        stop.update(status='FILLED', executedQty='.850')
+        self.position = D(0)
+        self.x.synchronize_exits(self.db)
+        self.assertEqual(self.db.execute('SELECT count(*) FROM copied_positions').fetchone(), (0,))
+        self.assertEqual(self.close_posts(), [])
 
     def test_two_sources_have_distinct_client_ids_and_legacy_orders_keep_their_id(self):
         peer = StrictBingXExecution('test-key', 'test-secret', self.case.tmp.name + '/peer.sqlite',
