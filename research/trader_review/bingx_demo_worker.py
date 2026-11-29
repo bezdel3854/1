@@ -12,7 +12,7 @@ import sqlite3
 import time
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 
-from .bingx_execution import EntryUnfilled, HyperliquidBingXCopy, ReconciliationRequired, require_entry_deadline
+from .bingx_execution import EntryUnfilled, HyperliquidBingXCopy, ReconciliationRequired, require_entry_deadline, balance_equity
 from .bingx_copy_worker import cycle
 from .finmonster_feed import Observer
 from .full_copy_contract import CopyBlocked, number
@@ -49,7 +49,7 @@ class BingXDemoExecution(StrictBingXExecution):
 
     def equity(self):
         rows = self._request('GET', 'user/balance', version=3)
-        return next(Decimal(str(r['equity'])) for r in rows if r['asset'] in ('VST','USDT'))
+        return balance_equity(rows, ('VST', 'USDT'))
 
     def contract_capital(self):
         # A spending allocation from actual VST funds, never a fake account balance.

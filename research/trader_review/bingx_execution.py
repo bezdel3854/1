@@ -6,7 +6,7 @@ import json
 import re
 import sqlite3
 import time
-from decimal import Decimal, ROUND_CEILING, ROUND_DOWN
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_DOWN
 from urllib.parse import urlencode, quote
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
@@ -42,6 +42,26 @@ class EntryUnfilled(RuntimeError):
 def require_entry_deadline(deadline_ms):
     if deadline_ms is not None and time.time_ns() // 1_000_000 >= deadline_ms:
         raise EntryExpired('source entry exceeded 30 second deadline')
+
+
+def balance_row(balances, assets):
+    if not isinstance(balances, list) or any(not isinstance(row, dict) for row in balances):
+        raise ValueError('Invalid exchange balance response')
+    rows = [row for row in balances if row.get('asset') in assets]
+    if len(rows) != 1:
+        raise ValueError('Missing or ambiguous exchange balance')
+    return rows[0]
+
+
+def balance_equity(balances, assets):
+    value = balance_row(balances, assets).get('equity')
+    try:
+        equity = Decimal(str(value)) if not isinstance(value, bool) else Decimal('NaN')
+    except (InvalidOperation, TypeError, ValueError):
+        raise ValueError('Invalid exchange equity') from None
+    if not equity.is_finite() or equity < 0:
+        raise ValueError('Invalid exchange equity')
+    return equity
 
 
 class BingXExecution:
@@ -131,7 +151,7 @@ class BingXExecution:
 
     def equity(self):
         balances = self._request("GET", "user/balance", version=3)
-        return next(Decimal(row["equity"]) for row in balances if row["asset"] == "USDT")
+        return balance_equity(balances, ('USDT',))
 
     def verify_position(self, symbol, direction, expected, closing_quantity):
         positions = self._request("GET", "user/positions", symbol=symbol)

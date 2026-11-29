@@ -34,6 +34,8 @@ class TerminalEntryTests(unittest.TestCase):
         self.attachments_use_filled = False
         self.timeout_once = False
         self.fill_next_exit = False
+        self.next_exit_status = 'FILLED'
+        self.next_exit_execution = None
         self.event = dict(orderId='entry', positionId='epoch', symbol='BTCUSDT',
                           action='OPEN', side='BUY', quantity=10, price=100,
                           updatedAt=time.time_ns() // 1_000_000)
@@ -85,8 +87,9 @@ class TerminalEntryTests(unittest.TestCase):
             self.orders[oid] = order
             if self.fill_next_exit:
                 self.fill_next_exit = False
-                order.update(status='FILLED', executedQty=kw['quantity'])
-                self.position -= D(kw['quantity'])
+                filled = self.next_exit_execution if self.next_exit_execution is not None else kw['quantity']
+                order.update(status=self.next_exit_status, executedQty=filled)
+                self.position -= D(filled)
             if self.timeout_once:
                 self.timeout_once = False
                 raise TimeoutError('simulated lost protection response')
@@ -232,6 +235,26 @@ class TerminalEntryTests(unittest.TestCase):
         self.assertEqual(self.db.execute('SELECT count(*) FROM copy_contracts').fetchone(), (0,))
         self.assertEqual(self.entry_posts(), 1)
         self.assertEqual(len(self.orders), 1)
+
+    def test_initial_protection_partial_fill_then_cancel_is_not_left_pending(self):
+        self.status, self.execution = 'FILLED', D('.850')
+        stop, profit = self.base.exits
+        self.base = replace(self.base, exits=(stop, replace(profit, kind='LIMIT',
+            full_position=False, quantity='.400', stop_price=None, price='110',
+            working_type=None, time_in_force='GTC')))
+        self.fill_next_exit, self.next_exit_status, self.next_exit_execution = True, 'CANCELLED', '.200'
+        self.assertEqual(self.apply(), D('.850'))
+        self.x.synchronize_exits(self.db)
+        self.assertEqual(D(self.db.execute('SELECT quantity FROM copied_positions').fetchone()[0]), D('.650'))
+        self.assertEqual(self.db.execute('SELECT count(*) FROM copy_exit_dispatch WHERE result IS NULL').fetchone(), (0,))
+        self.assertEqual(self.entry_posts(), 1)
+        self.assertEqual(self.db.execute('SELECT count(*) FROM locally_exited_epochs').fetchone(), (0,))
+        # A partial protection fill is not a fully closed epoch. A genuinely
+        # new source add may still be copied after exposure/protection checks.
+        self.execution = D('.425')
+        add = dict(self.event, orderId='add-after-partial-exit', quantity=5)
+        self.x.set_context(add, D(10), D('.085'))
+        self.assertEqual(self.copy.apply(add, D(10), D('.085'), self.market), D('1.075'))
 
     def test_partial_with_surviving_attached_children_resizes_only_owned_exits(self):
         self.keep_attachments = True

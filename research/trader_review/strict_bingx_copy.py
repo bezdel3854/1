@@ -11,7 +11,7 @@ import json
 import sqlite3
 import time
 
-from .bingx_execution import BingXAPIError, BingXExecution, EntryUnfilled, ReconciliationRequired, require_entry_deadline
+from .bingx_execution import BingXAPIError, BingXExecution, EntryUnfilled, ReconciliationRequired, require_entry_deadline, balance_row
 from .full_copy_contract import (CopyBlocked, compile_contract, number,
                                  settings_plan, verify_target_settings, exit_sync_plan)
 
@@ -112,9 +112,8 @@ class StrictBingXExecution(BingXExecution):
             # The live account endpoint may be unavailable. The signed USDT
             # balance also carries the account identity when BingX sends it in full.
             balances = self._request('GET', 'user/balance', version=3)
-            ids = [row.get('shortUid', row.get('userId')) for row in balances
-                   if row.get('asset') == 'USDT']
-            actual = ids[0] if len(ids) == 1 else None
+            row = balance_row(balances, ('USDT',))
+            actual = row.get('shortUid', row.get('userId'))
         if str(actual) != self.expected_uid:
             raise CopyBlocked('account_uid_mismatch_no_mutations_allowed')
 
@@ -669,8 +668,14 @@ class StrictBingXExecution(BingXExecution):
         # Otherwise removing a just-filled stop would erase the evidence.
         db.executemany('DELETE FROM copy_exit_orders WHERE epoch=? AND source_id=?', terminal)
         db.executemany('DELETE FROM copy_exit_history WHERE epoch=? AND order_id=?', retired_terminal)
-        db.execute('INSERT OR REPLACE INTO locally_exited_epochs VALUES (?,?)',
-                   (epoch, 'confirmed_bot_protection_fill'))
+        if actual:
+            # Partial protection execution leaves a managed position. It must
+            # not prohibit genuinely new source adds as if the epoch were flat.
+            db.execute('DELETE FROM locally_exited_epochs WHERE epoch=? AND reason=?',
+                       (epoch, 'confirmed_bot_protection_fill'))
+        else:
+            db.execute('INSERT OR REPLACE INTO locally_exited_epochs VALUES (?,?)',
+                       (epoch, 'confirmed_bot_protection_fill'))
         if not same_file:
             db.commit()
         target_db = db if same_file else copy_db
@@ -786,10 +791,13 @@ class StrictBingXExecution(BingXExecution):
         if not match:
             response = self._request('GET', 'trade/order', symbol=symbol, orderId=oid)
             terminal = response.get('order', response)
+            executed = number(terminal.get('executedQty'))
+            requested = number(params['quantity'], positive=True)
             if (str(terminal.get('orderId', terminal.get('orderID'))) == oid
-                    and terminal.get('status') == 'FILLED'
                     and self._matches(terminal, params)
-                    and number(terminal['executedQty']) == number(params['quantity'], positive=True)):
+                    and ((terminal.get('status') == 'FILLED' and executed == requested)
+                         or (terminal.get('status') in ('CANCELLED', 'CANCELED', 'EXPIRED', 'FAILED')
+                             and 0 < executed <= requested))):
                 match, filled = terminal, True
         if not match or not self._matches(match, params):
             raise ReconciliationRequired('Protection creation/replacement unconfirmed; never resubmit blindly')

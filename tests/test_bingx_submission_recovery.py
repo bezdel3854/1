@@ -15,6 +15,17 @@ from research.trader_review.bingx_execution import (
 
 
 class SubmissionRecoveryTests(unittest.TestCase):
+    def test_invalid_or_ambiguous_balance_is_recoverable_and_never_used_for_sizing(self):
+        for rows in [None, {}, [], [None], [{'asset': 'BTC', 'equity': '100'}],
+                     [{'asset': 'USDT'}], [{'asset': 'USDT', 'equity': 'NaN'}],
+                     [{'asset': 'USDT', 'equity': '-1'}], [{'asset': 'USDT', 'equity': True}],
+                     [{'asset': 'USDT', 'equity': '100'}, {'asset': 'USDT', 'equity': '200'}]]:
+            with self.subTest(rows=rows), patch.object(self.execution, '_request', return_value=rows):
+                with self.assertRaises(ValueError):
+                    self.execution.equity()
+        with patch.object(self.execution, '_request', return_value=[{'asset': 'USDT', 'equity': '99.9061'}]):
+            self.assertEqual(self.execution.equity(), Decimal('99.9061'))
+
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory()
         self.path = self.folder.name + '/journal.sqlite'
