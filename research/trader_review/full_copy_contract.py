@@ -194,11 +194,12 @@ def compile_contract(account, orders, coin, target_equity, rules, *, observed_ms
         if o.get('coin') != coin:
             continue
         if o.get('reduceOnly') is not True:
-            # A limit entry may already be partially filled. In execution-follow
-            # mode, copy only its confirmed fills from the ordered feed. Do not
-            # submit its remaining quantity as well: that would double-copy it.
+            # A non-reduce-only limit can add, reduce or reverse the source
+            # position. Execution-follow mode handles all those changes from
+            # confirmed fills, on either side. Its resting quantity is neither
+            # an executable signal nor certified reduce-only protection.
             if (copy_executed_entries_only and o.get('reduceOnly') is False
-                    and o.get('side') == ('B' if long else 'A')
+                    and o.get('side') in ('B', 'A')
                     and o.get('orderType') == 'Limit'
                     and o.get('isTrigger') is False
                     and o.get('tif') in ('Gtc', 'Ioc', 'Alo')):

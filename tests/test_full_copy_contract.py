@@ -135,6 +135,45 @@ class ContractTests(unittest.TestCase):
         self.orders.append({**self.orders[0], 'oid': 200, 'reduceOnly': False})
         with self.assertRaisesRegex(CopyBlocked, 'pending_source_entry'):self.compile()
 
+    def test_fill_follow_ignores_two_sided_resting_limits_for_long_and_short(self):
+        for source_qty, exit_side, levels in [('10', 'A', ('90', '110')),
+                                               ('-10', 'B', ('110', '90'))]:
+            for sync in (False, True):
+                with self.subTest(source_qty=source_qty, exit_sync=sync):
+                    self.account, self.orders, self.rules = fixture()
+                    self.account['assetPositions'][0]['position']['szi'] = source_qty
+                    for order, level in zip(self.orders, levels):
+                        order.update(side=exit_side, triggerPx=level, limitPx=level)
+                    self.orders.extend(dict(oid=200+i, coin='BTC', side=side,
+                        sz='3', limitPx=price, reduceOnly=False, isTrigger=False,
+                        orderType='Limit', tif='Gtc')
+                        for i, (side, price) in enumerate([('B', '80'), ('A', '120')]))
+                    contract = self.compile(copy_executed_entries_only=True,
+                                            for_exit_sync=sync, target_quantity='.3')
+                    self.assertEqual(D(contract.target_quantity), D('.3'))
+                    self.assertEqual([o.source_id for o in contract.exits], ['100', '101'])
+                    self.assertEqual(set(contract.entry_brackets()), {'stopLoss', 'takeProfit'})
+
+    def test_resting_limits_cannot_certify_protection_or_bypass_strict_mode(self):
+        self.orders = [dict(oid=200, coin='BTC', side='A', sz='10', limitPx='110',
+                            reduceOnly=False, isTrigger=False, orderType='Limit', tif='Gtc')]
+        with self.assertRaisesRegex(CopyBlocked, 'no_stop_loss'):
+            self.compile(copy_executed_entries_only=True)
+        with self.assertRaisesRegex(CopyBlocked, 'pending_source_entry'):
+            self.compile(copy_executed_entries_only=False, require_protection=False)
+
+    def test_fill_follow_still_rejects_unknown_and_trigger_entry_orders(self):
+        for changes in [dict(side='unknown'), dict(reduceOnly=None), dict(isTrigger=True),
+                        dict(orderType='Stop Market'), dict(tif='unknown'),
+                        dict(sz='0'), dict(limitPx='NaN')]:
+            with self.subTest(changes=changes):
+                self.orders = fixture()[1] + [dict(oid=200, coin='BTC', side='A',
+                    sz='3', limitPx='110', reduceOnly=False, isTrigger=False,
+                    orderType='Limit', tif='Gtc')]
+                self.orders[-1].update(changes)
+                with self.assertRaises(CopyBlocked):
+                    self.compile(copy_executed_entries_only=True)
+
     def test_limit_exit_semantics_remain_limit(self):
         self.orders[1].update(orderType='Limit', isTrigger=False, limitPx='110', tif='Alo', sz='10', isPositionTpsl=False)
         c=self.compile();o=c.exits[1].bingx(c.symbol)

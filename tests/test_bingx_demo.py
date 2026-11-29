@@ -190,11 +190,11 @@ class DemoTests(unittest.TestCase):
         with self.assertRaisesRegex(CopyBlocked,'pending_source_entry'):
             compile_contract(a,o+[pending],'BTC',300,r,observed_ms=1000,now_ms=1000)
 
-    def test_opposite_or_unknown_pending_order_remains_blocked(self):
+    def test_unknown_or_trigger_pending_order_remains_blocked(self):
         a,o,r=fixture()
         pending=dict(coin='BTC',oid=500,side='B',sz='20',limitPx='100',
                      reduceOnly=False,isTrigger=False,orderType='Limit',tif='Gtc')
-        for change in (dict(side='A'),dict(orderType='Stop Market'),dict(isTrigger=True)):
+        for change in (dict(side='unknown'),dict(orderType='Stop Market'),dict(isTrigger=True)):
             with self.subTest(change=change),self.assertRaisesRegex(CopyBlocked,'pending_source_entry'):
                 compile_contract(a,o+[{**pending,**change}],'BTC',300,r,
                     observed_ms=1000,now_ms=1000,copy_executed_entries_only=True)
