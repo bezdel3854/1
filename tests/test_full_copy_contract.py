@@ -2,6 +2,7 @@ import copy
 import hashlib
 import hmac
 import io
+from pathlib import Path
 from dataclasses import replace
 from decimal import Decimal as D
 import json
@@ -16,7 +17,7 @@ from research.trader_review.full_copy_contract import (
     CopyBlocked, compile_contract, exit_sync_plan, scaled_quantity,
     settings_plan, verify_target_settings, json_number)
 from research.trader_review.strict_bingx_copy import StrictBingXExecution, source_snapshot
-from research.trader_review.bingx_execution import ReconciliationRequired, HyperliquidBingXCopy, BingXExecution
+from research.trader_review.bingx_execution import BingXAPIError, ReconciliationRequired, HyperliquidBingXCopy, BingXExecution, EntryExpired
 from tests.test_bingx_freshness import FakeExecution
 
 
@@ -72,8 +73,34 @@ class ContractTests(unittest.TestCase):
         with self.assertRaisesRegex(CopyBlocked, 'single_full_position'): c.entry_brackets()
 
     def test_isolated_added_margin_is_not_replaced_by_leverage_alone(self):
+        p = self.account['assetPositions'][0]['position']
+        p.update(entryPx='100', marginUsed='565', unrealizedPnl='15',
+                 leverage={'type': 'isolated', 'value': 2, 'rawUsd': '-450'})
+        with self.assertRaisesRegex(CopyBlocked, 'isolated_collateral'):
+            self.compile()
+        self.assertTrue(self.compile(for_exit_sync=True).isolated_collateral_adjusted)
+
+    def test_standard_isolated_margin_ignores_unrealized_pnl_on_either_side(self):
+        for side, qty, raw_usd, unrealized_pnl, stops in (
+            ('A', '10', '-500', '15', ('90', '110')),
+            ('B', '-10', '1500', '-15', ('110', '90')),
+        ):
+            with self.subTest(side=side):
+                p = self.account['assetPositions'][0]['position']
+                p.update(szi=qty, entryPx='100', marginUsed=str(500 + D(unrealized_pnl)),
+                         unrealizedPnl=unrealized_pnl,
+                         leverage={'type': 'isolated', 'value': 2, 'rawUsd': raw_usd})
+                for order, stop in zip(self.orders, stops):
+                    order.update(side=side, triggerPx=stop)
+                contract = self.compile(target_quantity='.8')
+                self.assertEqual(contract.margin_type, 'ISOLATED')
+                self.assertEqual(D(contract.target_margin), D('40'))
+                self.assertFalse(contract.isolated_collateral_adjusted)
+
+    def test_unknown_isolated_collateral_prevents_entry(self):
         self.account['assetPositions'][0]['position']['leverage']['type'] = 'isolated'
-        with self.assertRaisesRegex(CopyBlocked, 'isolated_collateral'): self.compile()
+        with self.assertRaisesRegex(CopyBlocked, 'isolated_collateral'):
+            self.compile()
 
     def test_already_crossed_stop_and_profit_block_entry(self):
         for index, price, reason in [(0, '101', 'stop_already'), (1, '99', 'take_profit_already')]:
@@ -107,6 +134,45 @@ class ContractTests(unittest.TestCase):
     def test_unknown_orders_and_pending_entries_are_not_silently_ignored(self):
         self.orders.append({**self.orders[0], 'oid': 200, 'reduceOnly': False})
         with self.assertRaisesRegex(CopyBlocked, 'pending_source_entry'):self.compile()
+
+    def test_fill_follow_ignores_two_sided_resting_limits_for_long_and_short(self):
+        for source_qty, exit_side, levels in [('10', 'A', ('90', '110')),
+                                               ('-10', 'B', ('110', '90'))]:
+            for sync in (False, True):
+                with self.subTest(source_qty=source_qty, exit_sync=sync):
+                    self.account, self.orders, self.rules = fixture()
+                    self.account['assetPositions'][0]['position']['szi'] = source_qty
+                    for order, level in zip(self.orders, levels):
+                        order.update(side=exit_side, triggerPx=level, limitPx=level)
+                    self.orders.extend(dict(oid=200+i, coin='BTC', side=side,
+                        sz='3', limitPx=price, reduceOnly=False, isTrigger=False,
+                        orderType='Limit', tif='Gtc')
+                        for i, (side, price) in enumerate([('B', '80'), ('A', '120')]))
+                    contract = self.compile(copy_executed_entries_only=True,
+                                            for_exit_sync=sync, target_quantity='.3')
+                    self.assertEqual(D(contract.target_quantity), D('.3'))
+                    self.assertEqual([o.source_id for o in contract.exits], ['100', '101'])
+                    self.assertEqual(set(contract.entry_brackets()), {'stopLoss', 'takeProfit'})
+
+    def test_resting_limits_cannot_certify_protection_or_bypass_strict_mode(self):
+        self.orders = [dict(oid=200, coin='BTC', side='A', sz='10', limitPx='110',
+                            reduceOnly=False, isTrigger=False, orderType='Limit', tif='Gtc')]
+        with self.assertRaisesRegex(CopyBlocked, 'no_stop_loss'):
+            self.compile(copy_executed_entries_only=True)
+        with self.assertRaisesRegex(CopyBlocked, 'pending_source_entry'):
+            self.compile(copy_executed_entries_only=False, require_protection=False)
+
+    def test_fill_follow_still_rejects_unknown_and_trigger_entry_orders(self):
+        for changes in [dict(side='unknown'), dict(reduceOnly=None), dict(isTrigger=True),
+                        dict(orderType='Stop Market'), dict(tif='unknown'),
+                        dict(sz='0'), dict(limitPx='NaN')]:
+            with self.subTest(changes=changes):
+                self.orders = fixture()[1] + [dict(oid=200, coin='BTC', side='A',
+                    sz='3', limitPx='110', reduceOnly=False, isTrigger=False,
+                    orderType='Limit', tif='Gtc')]
+                self.orders[-1].update(changes)
+                with self.assertRaises(CopyBlocked):
+                    self.compile(copy_executed_entries_only=True)
 
     def test_limit_exit_semantics_remain_limit(self):
         self.orders[1].update(orderType='Limit', isTrigger=False, limitPx='110', tif='Alo', sz='10', isPositionTpsl=False)
@@ -162,7 +228,7 @@ class StrictExecutionTests(unittest.TestCase):
         self.x=StrictBingXExecution('test-key','test-secret',self.path,trading_enabled=True,
                                   source_client=None,source_address='public-test-address',expected_uid='123')
         a,o,r=fixture();self.contract=compile_contract(a,o,'BTC',85,r,observed_ms=1000,now_ms=1000)
-        self.x._contract=lambda *a:self.contract
+        self.x._contract=lambda *a,**kw:self.contract
         self.x.equity=lambda:D('85')
         self.x.hedge_mode=lambda:False
         self.orders=[];self.requests=[];self.leverage=20;self.margin='ISOLATED'
@@ -190,7 +256,9 @@ class StrictExecutionTests(unittest.TestCase):
             if method=='POST' and kw['type']=='MARKET':
                 if kw.get('reduceOnly')=='true':return {'orderId':'close'}
                 for i,k in enumerate(['stopLoss','takeProfit']):
-                    p=json.loads(kw[k]);self.orders.append(dict(orderId=str(i+1),symbol='BTC-USDT',
+                    if k not in kw:
+                        continue
+                    p=json.loads(kw[k]);self.orders.append(dict(orderId=str(len(self.orders)+1),symbol='BTC-USDT',
                         positionSide='BOTH',side='SELL',type=p['type'],origQty=kw['quantity'],
                         stopPrice=p['stopPrice'],workingType=p['workingType'],reduceOnly=True))
                 return {'orderId':'parent'}
@@ -211,8 +279,161 @@ class StrictExecutionTests(unittest.TestCase):
         self.x.submit('entry','BTC-USDT','BUY',D('.850'),deadline_ms=self.deadline)
         self.assertEqual(sum(m=='POST' and p=='trade/order' for m,p,_ in self.requests),1)
 
+    def test_isolated_entry_sets_and_reads_back_margin_before_sending_brackets(self):
+        self.margin = 'CROSSED'
+        self.contract = replace(self.contract, margin_type='ISOLATED')
+        self.x.submit('entry', 'BTC-USDT', 'BUY', D('.850'), deadline_ms=self.deadline)
+        settings = [(method, params) for method, path, params in self.requests if path == 'trade/marginType']
+        self.assertEqual([method for method, _ in settings], ['GET', 'POST', 'GET'])
+        self.assertEqual(settings[1][1]['marginType'], 'ISOLATED')
+        entry = next(params for method, path, params in self.requests if (method, path) == ('POST', 'trade/order'))
+        self.assertIn('stopLoss', entry)
+        self.assertIn('takeProfit', entry)
+
+    def test_live_allocation_blocks_entry_before_settings_changes(self):
+        self.x.live_allocation = D('100')
+        self.x.equity = lambda: D('185')
+        original = self.x._request
+        other_position = dict(symbol='ETH-USDT', positionAmt='1', initialMargin='60')
+        with sqlite3.connect(self.path) as db:
+            db.execute('CREATE TABLE copied_positions(epoch TEXT, quantity TEXT)')
+            db.execute('INSERT INTO copied_positions VALUES (?,?)', ('existing', '1'))
+            db.execute('INSERT INTO copy_contracts VALUES (?,?,?,?)',
+                       ('existing', 'ETH-USDT', '.1', '{}'))
+        def request(method, path, **kwargs):
+            if path == 'user/positions' and 'symbol' not in kwargs:
+                return [other_position]
+            return original(method, path, **kwargs)
+        self.x._request = request
+
+        self.assertEqual(self.x.contract_capital(), D('100'))
+        with self.assertRaisesRegex(CopyBlocked, 'entry_exceeds_live_margin_allocation'):
+            self.x.submit('entry', 'BTC-USDT', 'BUY', D('.850'), deadline_ms=self.deadline)
+        self.assertFalse(any(method == 'POST' for method, _, _ in self.requests))
+
+    def test_live_copies_confirmed_fill_with_resting_entry_and_requires_protection(self):
+        account, protection, rules = fixture()
+        remaining = dict(oid=200, coin='BTC', side='B', sz='3', limitPx='99',
+                         reduceOnly=False, isTrigger=False, orderType='Limit', tif='Gtc')
+        self.x._rules = lambda _: rules
+        compile_live = StrictBingXExecution._contract.__get__(self.x)
+        with patch('research.trader_review.strict_bingx_copy.source_snapshot',
+                   return_value=(account, [*protection, remaining], time.time_ns() // 1_000_000)):
+            contract = compile_live('BTC-USDT', D('.085'), D('.3'))
+        self.assertEqual(D(contract.target_quantity), D('.3'))
+        self.assertEqual(set(contract.entry_brackets()), {'stopLoss', 'takeProfit'})
+
+        for kept, keys in [(protection[:1], {'stopLoss'}),
+                           (protection[1:], {'takeProfit'}), ([], set())]:
+            with patch('research.trader_review.strict_bingx_copy.source_snapshot',
+                       return_value=(account, [*kept, remaining], time.time_ns() // 1_000_000)):
+                contract = compile_live('BTC-USDT', D('.085'), D('.3'))
+                self.assertEqual(set(self.x.entry_brackets(contract)), keys)
+
+    def test_favorable_entry_prices_pass_for_both_sides(self):
+        self.assertEqual(self.x.entry_price_parameters('BUY', D('100'), {'price': '99'}), {})
+        self.assertEqual(self.x.entry_price_parameters('SELL', D('100'), {'price': '101'}), {})
+        for side, price in [('BUY', '100.2'), ('SELL', '99.8')]:
+            with self.assertRaises(CopyBlocked):
+                self.x.entry_price_parameters(side, D('100'), {'price': price})
+
+    def test_optional_source_protection_is_adopted_and_not_duplicated_on_retry(self):
+        for count in (0, 1, 2):
+            with self.subTest(exits=count):
+                # Independent bracket shapes; previous positions and their
+                # protection do not coexist in this fixture.
+                self.orders.clear()
+                with sqlite3.connect(self.path) as db:
+                    for table in ('copy_contracts', 'copy_exit_orders', 'copy_entry_children'):
+                        db.execute('DELETE FROM ' + table)
+                self.contract = replace(self.contract, exits=self.contract.exits[:count])
+                signal = 'optional-' + str(count)
+                self.x.set_context(dict(self.event, orderId=signal, positionId=signal), D('0'), D('.085'))
+                self.x.submit(signal, 'BTC-USDT', 'BUY', D('.850'), deadline_ms=self.deadline)
+                self.x.submit(signal, 'BTC-USDT', 'BUY', D('.850'), deadline_ms=self.deadline)
+                with sqlite3.connect(self.path) as db:
+                    self.assertEqual(db.execute(
+                        'SELECT adopted FROM copy_entry_children WHERE signal_id=?', (signal,)).fetchone(), (1,))
+                self.assertEqual(sum(m == 'POST' and path == 'trade/order'
+                                     for m, path, _ in self.requests), count + 1)
+                # Start the next case with the original source's complete pair.
+                self.contract = compile_contract(*fixture()[:2], 'BTC', 85, fixture()[2],
+                                                 observed_ms=1000, now_ms=1000)
+
+    def test_account_equity_changes_combined_margin_budget(self):
+        self.x.use_account_equity = True
+        positions = [{'initialMargin': '90'}]
+        self.x.equity = lambda: D('120')
+        self.x.verify_live_margin_budget(positions, D('2'), D('10'), D('100'))
+
+        self.x.equity = lambda: D('100')
+        with self.assertRaisesRegex(CopyBlocked, 'entry_exceeds_live_margin_allocation'):
+            self.x.verify_live_margin_budget(positions, D('2'), D('10'), D('100'))
+
+    def test_source_can_add_stop_after_entry_without_initial_protection(self):
+        full = self.contract
+        self.contract = replace(full, exits=())
+        self.x.submit('entry', 'BTC-USDT', 'BUY', D('.850'), deadline_ms=self.deadline)
+        self.x._positions = lambda *_: [{'positionAmt': '.850'}]
+        self.contract = replace(full, exits=full.exits[:1])
+        with self.position_state() as state, patch.object(
+                self.x, '_dispatch_exit', return_value=False) as dispatch:
+            self.x.synchronize_exits(state)
+        change = dispatch.call_args.args[2]
+        self.assertEqual(change['action'], 'create')
+        self.assertEqual(change['parameters']['type'], 'STOP_MARKET')
+        self.assertEqual(D(change['parameters']['quantity']), D('.850'))
+
+    def test_other_trader_reserves_symbol_until_protection_cleanup(self):
+        peer = Path(self.tmp.name) / 'peer.sqlite'
+        StrictBingXExecution('key', 'secret', peer, source_client=None, source_address='peer')
+        self.x.peer_journals = (peer,)
+        with sqlite3.connect(peer) as db:
+            db.execute('INSERT INTO copy_contracts VALUES (?,?,?,?)', ('peer', 'BTC-USDT', '.1', '{}'))
+        with self.assertRaisesRegex(CopyBlocked, 'symbol_reserved_by_another_trader'):
+            self.x.submit('entry', 'BTC-USDT', 'BUY', D('.850'), deadline_ms=self.deadline)
+        self.assertFalse(any(method == 'POST' for method, _, _ in self.requests))
+
+        with sqlite3.connect(peer) as db:
+            db.execute('DELETE FROM copy_contracts WHERE epoch=?', ('peer',))
+        self.x.submit('entry', 'BTC-USDT', 'BUY', D('.850'), deadline_ms=self.deadline)
+        self.assertEqual(sum(method == 'POST' and path == 'trade/order'
+                             for method, path, _ in self.requests), 1)
+
+    def test_live_identity_fallback_requires_full_matching_uid(self):
+        for uid in ('123', '1**3', '456'):
+            with self.subTest(uid=uid), patch.object(self.x, '_request', side_effect=[
+                BingXAPIError(100400, 'Endpoint unavailable'),
+                [{'asset': 'USDT', 'userId': uid}],
+            ]) as api:
+                if uid == '123':
+                    self.x.verify_account_identity()
+                else:
+                    with self.assertRaisesRegex(CopyBlocked, 'account_uid_mismatch'):
+                        self.x.verify_account_identity()
+                api.assert_called_with('GET', 'user/balance', version=3)
+
+    def test_isolated_collateral_change_blocks_adds_but_keeps_stop_sync(self):
+        self.contract = replace(self.contract, margin_type='ISOLATED')
+        self.x.submit('entry', 'BTC-USDT', 'BUY', D('.850'), deadline_ms=self.deadline)
+        self.x._positions = lambda _: [{'positionAmt': '.850'}]
+        self.contract = replace(
+            self.contract, isolated_collateral_adjusted=True,
+            exits=(replace(self.contract.exits[0], stop_price='91'), self.contract.exits[1]))
+
+        with self.position_state() as state:
+            self.x.synchronize_exits(state)
+        self.assertEqual(self.x.open_blocker, 'isolated_collateral_requires_separate_verified_transfer')
+        self.assertTrue(any(str(o.get('stopPrice')) == '91' for o in self.orders))
+
+    def test_live_identity_fallback_uses_exchange_uid_over_internal_user_id(self):
+        with patch.object(self.x, '_request', side_effect=[
+                BingXAPIError(100400, 'Endpoint unavailable'),
+                [{'asset': 'USDT', 'userId': '999999999999', 'shortUid': '123'}]]):
+            self.x.verify_account_identity()
+
     def test_missing_source_protection_or_inflated_minimum_prevents_order(self):
-        self.x._contract=lambda *a:(_ for _ in ()).throw(CopyBlocked('source_has_no_stop_loss'))
+        self.x._contract=lambda *a,**kw:(_ for _ in ()).throw(CopyBlocked('source_has_no_stop_loss'))
         with self.assertRaises(CopyBlocked):self.x.submit('entry','BTC-USDT','BUY',D('.850'),deadline_ms=self.deadline)
         self.assertFalse(any(m=='POST' for m,_,_ in self.requests))
         self.requests.clear()
@@ -249,6 +470,158 @@ class StrictExecutionTests(unittest.TestCase):
             network.assert_not_called()
         state.close()
 
+    def test_live_receipt_recovers_by_readback_without_another_post(self):
+        params = self.contract.exits[0].bingx('BTC-USDT')
+        change = dict(action='create', source_id='100', parameters=params)
+        order = dict(params, orderId='12345', origQty=params['quantity'])
+        with sqlite3.connect(self.path) as db:
+            db.execute('INSERT INTO copy_exit_dispatch VALUES (1,?,?,?,?,NULL)',
+                       ('epoch', '100', 'create', json.dumps(change)))
+            db.execute('INSERT INTO copy_exit_receipts VALUES (?,?,?)',
+                       (1, '12345', json.dumps({'orderId': '12345'})))
+        self.orders = [order]
+        state = sqlite3.connect(':memory:')
+        state.execute('CREATE TABLE copied_positions(epoch TEXT,quantity TEXT)')
+        self.x.synchronize_exits(state)
+        self.assertFalse(any(m in ('POST', 'DELETE') for m, _, _ in self.requests))
+        with sqlite3.connect(self.path) as db:
+            self.assertIsNotNone(db.execute('SELECT result FROM copy_exit_dispatch').fetchone()[0])
+        state.close()
+
+    def test_protective_limit_order_requires_matching_time_in_force(self):
+        params = dict(symbol='BTC-USDT', side='SELL', positionSide='BOTH',
+                      type='LIMIT', quantity='.850', price='110', timeInForce='GTC')
+        actual = dict(params, origQty='.850')
+        self.assertTrue(self.x._matches(actual, params))
+        for wrong in ('IOC', 'FOK', None):
+            self.assertFalse(self.x._matches(dict(actual, timeInForce=wrong), params))
+
+    def test_cancel_timeout_recovers_verified_terminal_orders_and_preserves_fill_proof(self):
+        change = dict(action='cancel', source_id='100', order_id='12345')
+        params = self.contract.exits[0].bingx('BTC-USDT')
+        for status, filled, active in [('CANCELLED', '0', False), ('NEW', '0', True),
+                                      ('CANCELLED', '.1', False), ('FILLED', '.850', False),
+                                      ('CANCELLED', '0', True)]:
+            with self.subTest(status=status, filled=filled, active=active):
+                with sqlite3.connect(self.path) as db:
+                    db.execute('DELETE FROM copy_exit_dispatch')
+                    db.execute('INSERT OR REPLACE INTO copy_exit_orders VALUES (?,?,?,?)',
+                               ('epoch', '100', '12345', json.dumps(params)))
+                    db.execute('INSERT INTO copy_exit_dispatch VALUES (1,?,?,?,?,NULL)',
+                               ('epoch', '100', 'cancel', json.dumps(change)))
+                terminal = dict(orderId='12345', symbol='BTC-USDT', side='SELL', status=status, executedQty=filled)
+                state = sqlite3.connect(':memory:')
+                state.execute('CREATE TABLE copied_positions(epoch TEXT,quantity TEXT)')
+                with patch.object(self.x, 'verify_account_identity'), \
+                        patch.object(self.x, '_orders', return_value=[terminal] if active else []), \
+                        patch.object(self.x, '_request', return_value=terminal) as api:
+                    if status in ('CANCELLED', 'FILLED') and not active:
+                        self.x.synchronize_exits(state)
+                    else:
+                        with self.assertRaises(ReconciliationRequired):
+                            self.x.synchronize_exits(state)
+                    api.assert_called_once_with('GET', 'trade/order', symbol='BTC-USDT', orderId='12345')
+                with sqlite3.connect(self.path) as db:
+                    completed = db.execute('SELECT result FROM copy_exit_dispatch').fetchone()[0]
+                    done = status in ('CANCELLED', 'FILLED') and not active
+                    self.assertEqual(completed is not None, done)
+                    if done:
+                        self.assertEqual(db.execute('SELECT count(*) FROM copy_exit_orders').fetchone()[0],
+                                         1 if D(filled) else 0)
+                state.close()
+
+    def test_cancel_preflight_read_failure_does_not_create_a_false_dispatch_fence(self):
+        change = dict(action='cancel', source_id='100', order_id='12345')
+        params = self.contract.exits[0].bingx('BTC-USDT')
+        with sqlite3.connect(self.path) as db:
+            db.execute('INSERT INTO copy_exit_orders VALUES (?,?,?,?)',
+                       ('epoch', '100', '12345', json.dumps(params)))
+            db.commit()
+            with patch.object(self.x, '_request', side_effect=TimeoutError('preflight failed')) as api:
+                with self.assertRaises(TimeoutError):
+                    self.x._dispatch_exit(db, 'epoch', change, 'BTC-USDT')
+            api.assert_called_once_with('GET', 'trade/order', symbol='BTC-USDT', orderId='12345')
+            self.assertEqual(db.execute('SELECT count(*) FROM copy_exit_dispatch').fetchone(), (0,))
+            self.assertEqual(db.execute('SELECT order_id FROM copy_exit_orders').fetchone(), ('12345',))
+            terminal = dict(orderId='12345', symbol='BTC-USDT', status='CANCELLED', executedQty='0')
+            with patch.object(self.x, '_request', return_value=terminal) as api, \
+                    patch.object(self.x, '_orders', return_value=[]):
+                self.assertFalse(self.x._dispatch_exit(db, 'epoch', change, 'BTC-USDT'))
+            api.assert_called_once_with('GET', 'trade/order', symbol='BTC-USDT', orderId='12345')
+            self.assertEqual(db.execute('SELECT count(*) FROM copy_exit_dispatch WHERE result IS NULL').fetchone(), (0,))
+
+    def test_cancel_without_owned_metadata_never_calls_exchange(self):
+        with sqlite3.connect(self.path) as db, patch.object(self.x, '_request') as api:
+            with self.assertRaisesRegex(ReconciliationRequired, 'owned order metadata'):
+                self.x._dispatch_exit(db, 'epoch', dict(action='cancel', source_id='manual', order_id='12345'), 'BTC-USDT')
+            api.assert_not_called()
+            self.assertEqual(db.execute('SELECT count(*) FROM copy_exit_dispatch').fetchone(), (0,))
+
+    def test_expiry_after_entry_preparation_releases_unsent_reservation(self):
+        calls = 0
+        with patch('research.trader_review.bingx_execution.time.time_ns',
+                   return_value=(self.deadline - 10000) * 1_000_000) as clock:
+            def mode():
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    clock.return_value = (self.deadline + 1) * 1_000_000
+                return False
+            self.x.hedge_mode = mode
+            with self.assertRaises(EntryExpired):
+                self.x.submit('entry', 'BTC-USDT', 'BUY', D('.850'), deadline_ms=self.deadline)
+        self.assertFalse(any(m == 'POST' and p == 'trade/order' for m, p, _ in self.requests))
+        state = sqlite3.connect(':memory:')
+        state.execute('CREATE TABLE copied_positions(epoch TEXT,quantity TEXT)')
+        self.requests.clear()
+        self.x.synchronize_exits(state)
+        self.assertFalse(any(m in ('POST', 'DELETE') for m, _, _ in self.requests))
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM copy_entry_children').fetchone()[0], 0)
+            self.assertEqual(db.execute('SELECT count(*) FROM copy_contracts').fetchone()[0], 0)
+        state.close()
+
+    def test_definitive_rejection_clears_reservation_but_ambiguous_post_keeps_fence(self):
+        for rejected in (True, False):
+            with self.subTest(rejected=rejected):
+                client_id = self.x.client_id('entry')
+                with sqlite3.connect(self.path) as db:
+                    db.execute('DELETE FROM bingx_submission_errors')
+                    db.execute('INSERT OR REPLACE INTO bingx_submissions VALUES (?,?)', (client_id, '{}'))
+                    db.execute('INSERT OR REPLACE INTO copy_contracts VALUES (?,?,?,?)',
+                               ('epoch', 'BTC-USDT', '.085', '{}'))
+                    db.execute('INSERT OR REPLACE INTO copy_entry_children VALUES (?,?,?,?,?,?,0)',
+                               ('entry', 'epoch', 'BTC-USDT', '.850', '[]', '{}'))
+                    if rejected:
+                        db.execute('INSERT INTO bingx_submission_errors VALUES (?,?,?)',
+                                   (client_id, 109400, 'invalid quantity'))
+                state = sqlite3.connect(':memory:')
+                state.execute('CREATE TABLE copied_positions(epoch TEXT,quantity TEXT)')
+                self.requests.clear()
+                if rejected:
+                    self.x.synchronize_exits(state)
+                else:
+                    with self.assertRaisesRegex(ReconciliationRequired, 'Unadopted'):
+                        self.x.synchronize_exits(state)
+                self.assertFalse(any(m in ('POST', 'DELETE') for m, _, _ in self.requests))
+                with sqlite3.connect(self.path) as db:
+                    self.assertEqual(db.execute('SELECT count(*) FROM copy_entry_children').fetchone()[0],
+                                     0 if rejected else 1)
+                state.close()
+
+    def test_live_immediately_filled_protection_is_confirmed_without_resubmission(self):
+        params = self.contract.exits[0].bingx('BTC-USDT')
+        change = dict(action='create', source_id='100', parameters=params)
+        terminal = dict(params, orderId='12345', origQty=params['quantity'],
+                        executedQty=params['quantity'], status='FILLED')
+        with sqlite3.connect(self.path) as db:
+            db.execute('INSERT INTO copy_exit_dispatch VALUES (1,?,?,?,?,NULL)',
+                       ('epoch', '100', 'create', json.dumps(change)))
+            with patch.object(self.x, '_orders', return_value=[]), \
+                    patch.object(self.x, '_request', return_value=terminal) as api:
+                self.assertTrue(self.x._confirm_exit(db, 1, 'epoch', change, '12345', {}))
+                api.assert_called_once_with('GET', 'trade/order', symbol='BTC-USDT', orderId='12345')
+
     def test_reduction_does_not_require_new_source_protection(self):
         self.x._contract=lambda *a:(_ for _ in ()).throw(AssertionError('must not read new-entry protections'))
         self.x.submit('close','BTC-USDT','SELL',D('.850'),reduce_only=True)
@@ -275,10 +648,47 @@ class StrictExecutionTests(unittest.TestCase):
         self.assertEqual(sum(p=='trade/cancelReplace' for _,p,_ in self.requests),1)
         state.close()
 
+    def test_partial_fill_during_replace_is_reconciled_from_retired_order_after_restart(self):
+        self.x.submit('entry', 'BTC-USDT', 'BUY', D('.850'), deadline_ms=self.deadline)
+        state = sqlite3.connect(self.path)
+        state.execute('CREATE TABLE copied_positions(epoch TEXT,quantity TEXT)')
+        state.execute("INSERT INTO copied_positions VALUES ('epoch','.850')")
+        state.commit()
+        actual = [D('.850')]
+        self.x._positions = lambda *args: [{'positionAmt': str(actual[0])}]
+        original = self.x._request
+        old_order = dict(self.orders[0])
+        def request(method, path, **kwargs):
+            if method == 'GET' and path == 'trade/order' and 'orderId' in kwargs:
+                if kwargs['orderId'] == '1':
+                    return {**old_order, 'status': 'CANCELLED', 'executedQty': '.450'}
+                order = next(o for o in self.orders if o['orderId'] == kwargs['orderId'])
+                return {**order, 'status': 'NEW', 'executedQty': '0'}
+            result = original(method, path, **kwargs)
+            if method == 'POST' and path == 'trade/cancelReplace' and kwargs['cancelOrderId'] == '1':
+                actual[0] = D('.400')
+            return result
+        self.x._request = request
+        self.contract = replace(self.contract, exits=(replace(self.contract.exits[0], stop_price='91'), self.contract.exits[1]))
+        self.x.synchronize_exits(state)
+        self.assertEqual(state.execute('SELECT order_id FROM copy_exit_history').fetchone(), ('1',))
+        restarted = StrictBingXExecution('test-key', 'test-secret', self.path, trading_enabled=True,
+                                       source_client=None, source_address='test', expected_uid='123')
+        restarted._request = request
+        restarted._positions = self.x._positions
+        restarted._contract = lambda *args, **kwargs: (_ for _ in ()).throw(CopyBlocked('source_snapshot_changed'))
+        restarted.synchronize_exits(state)
+        self.assertEqual(D(state.execute('SELECT quantity FROM copied_positions').fetchone()[0]), D('.400'))
+        self.assertEqual(D(state.execute("SELECT executed_qty FROM copy_exit_fills WHERE order_id='1'").fetchone()[0]), D('.450'))
+        self.assertEqual(state.execute('SELECT count(*) FROM copy_exit_history').fetchone(), (0,))
+        self.assertEqual(state.execute("SELECT order_id FROM copy_exit_orders WHERE source_id='100'").fetchone(), ('101',))
+        self.assertEqual(sum(m == 'POST' and p == 'trade/cancelReplace' for m, p, _ in self.requests), 1)
+        state.close()
+
     def test_removed_source_stop_keeps_existing_protection_and_blocks_increases(self):
         self.x.submit('entry','BTC-USDT','BUY',D('.850'),deadline_ms=self.deadline)
         self.x._positions=lambda *a:[{'positionAmt':'.850'}]
-        self.x._contract=lambda *a:(_ for _ in ()).throw(CopyBlocked('source_has_no_stop_loss'))
+        self.x._contract=lambda *a,**kw:(_ for _ in ()).throw(CopyBlocked('source_has_no_stop_loss'))
         self.requests.clear();state=self.position_state();self.x.synchronize_exits(state)
         self.assertEqual(self.x.open_blocker,'source_has_no_stop_loss')
         self.assertFalse(any(m in ('POST','DELETE') for m,_,_ in self.requests));state.close()
@@ -289,7 +699,8 @@ class StrictExecutionTests(unittest.TestCase):
         original=self.x._request
         def query(method,path,**kw):
             if method=='GET' and path=='trade/order' and 'orderId' in kw:
-                return {'executedQty':'.850' if kw['orderId']=='1' else '0','side':'SELL','status':'FILLED' if kw['orderId']=='1' else 'NEW'}
+                return {'orderId':kw['orderId'],'symbol':kw['symbol'],
+                        'executedQty':'.850' if kw['orderId']=='1' else '0','side':'SELL','status':'FILLED' if kw['orderId']=='1' else 'NEW'}
             return original(method,path,**kw)
         self.x._request=query
         self.x.synchronize_exits(state)
@@ -307,11 +718,38 @@ class StrictExecutionTests(unittest.TestCase):
         original=self.x._request
         def query(method,path,**kw):
             if method=='GET' and path=='trade/order' and 'orderId' in kw:
-                return {'executedQty':'0','side':'SELL','status':'NEW'}
+                return {'orderId':kw['orderId'],'symbol':kw['symbol'],
+                        'executedQty':'0','side':'SELL','status':'NEW'}
             return original(method,path,**kw)
         self.x._request=query;state=self.position_state()
         with self.assertRaisesRegex(ReconciliationRequired,'not explained'):self.x.synchronize_exits(state)
         self.assertEqual(state.execute('SELECT quantity FROM copied_positions').fetchone()[0],'.850');state.close()
+
+    def test_protective_reconciliation_rejects_wrong_identity_and_incomplete_fills(self):
+        self.x.submit('entry', 'BTC-USDT', 'BUY', D('.850'), deadline_ms=self.deadline)
+        self.x._positions = lambda *args: []
+        original = self.x._request
+        for mutation in ({'orderId': '999'}, {'symbol': 'SOL-USDT'}, {'side': 'BUY'},
+                         {'executedQty': None}, {'executedQty': '1.7'}):
+            with self.subTest(mutation=mutation):
+                def query(method, path, **kwargs):
+                    if method == 'GET' and path == 'trade/order' and 'orderId' in kwargs:
+                        result = dict(orderId=kwargs['orderId'], symbol=kwargs['symbol'], side='SELL',
+                                      executedQty='.850' if kwargs['orderId'] == '1' else '0')
+                        if kwargs['orderId'] == '1':
+                            result.update(mutation)
+                            if result['executedQty'] is None:
+                                del result['executedQty']
+                        return result
+                    return original(method, path, **kwargs)
+                self.x._request = query
+                state = self.position_state()
+                with self.assertRaises(ReconciliationRequired):
+                    self.x.synchronize_exits(state)
+                self.assertEqual(state.execute('SELECT quantity FROM copied_positions').fetchone(), ('.850',))
+                with sqlite3.connect(self.path) as db:
+                    self.assertEqual(db.execute('SELECT count(*) FROM copy_exit_fills').fetchone(), (0,))
+                state.close()
 
     def test_price_basis_guard_prevents_chasing_entry(self):
         self.x._rules=lambda *a:{'price':'101'}

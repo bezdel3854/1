@@ -5,12 +5,13 @@ import sqlite3
 import tempfile
 import unittest
 import time
+import types
 from dataclasses import asdict
 from decimal import Decimal as D
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 from urllib.parse import urlsplit
 
-from research.trader_review.bingx_demo_worker import BingXDemoExecution
+from research.trader_review.bingx_demo_worker import BingXDemoExecution, confirm_demo_funding
 from research.trader_review.full_copy_contract import compile_contract, CopyBlocked
 from tests.test_full_copy_contract import fixture
 from tests.test_bingx_freshness import FakeExecution
@@ -19,6 +20,77 @@ from research.trader_review.bingx_copy_worker import batch_executed_entries
 
 
 class DemoTests(unittest.TestCase):
+    def funding_fixture(self):
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        db.executescript('CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT);'
+                         'CREATE TABLE copy_cutover(id INTEGER PRIMARY KEY,ms INTEGER);'
+                         'INSERT INTO copy_cutover VALUES(1,1);')
+        for table in ('bingx_submissions','copied_positions','copy_exit_dispatch','copy_exit_orders','copy_plans'):
+            db.execute('CREATE TABLE '+table+'(id TEXT)')
+        source = types.SimpleNamespace(address='new-source', poll=Mock())
+        copier = types.SimpleNamespace(db=db, cutover_ms=1)
+        execution = Mock()
+        execution.equity.return_value = D('489.8475')
+        execution._request.return_value = []
+        execution._orders.return_value = []
+        return source, copier, execution
+
+    def test_adopt_actual_flat_vst_balance_without_requiring_reset_to_allocation(self):
+        source, copier, x = self.funding_fixture()
+        self.assertTrue(confirm_demo_funding(source, copier, x, D(300), adopt_funded=True))
+        record = json.loads(copier.db.execute("SELECT value FROM meta WHERE key='demo_funding_verified'").fetchone()[0])
+        self.assertEqual(record['actual_equity'], '489.8475')
+        self.assertEqual(record['allocation'], '300')
+        self.assertGreater(copier.cutover_ms, 1)
+        source.poll.assert_called_once()
+        x._request.assert_called_once_with('GET', 'user/positions')
+
+    def test_existing_funds_need_explicit_adoption_and_sufficient_actual_balance(self):
+        source, copier, x = self.funding_fixture()
+        self.assertFalse(confirm_demo_funding(source, copier, x, D(300)))
+        x.equity.return_value = D('299.99')
+        self.assertFalse(confirm_demo_funding(source, copier, x, D(300), adopt_funded=True))
+        source.poll.assert_not_called()
+        self.assertEqual(copier.cutover_ms, 1)
+
+    def test_funded_demo_adoption_rejects_exposure_or_old_trade_claims(self):
+        source, copier, x = self.funding_fixture()
+        x._request.return_value = [{'positionAmt': '1'}]
+        with self.assertRaises(CopyBlocked):
+            confirm_demo_funding(source, copier, x, D(300), adopt_funded=True)
+        x._request.return_value = []
+        copier.db.execute("INSERT INTO bingx_submissions VALUES ('unknown-old-order')")
+        with self.assertRaises(ReconciliationRequired):
+            confirm_demo_funding(source, copier, x, D(300), adopt_funded=True)
+        source.poll.assert_not_called()
+
+    def test_wrong_uid_cannot_adopt_funds_or_baseline_new_source(self):
+        source, copier, x = self.funding_fixture()
+        x.verify_account_identity.side_effect = CopyBlocked('account_uid_mismatch_no_mutations_allowed')
+        with self.assertRaises(CopyBlocked):
+            confirm_demo_funding(source, copier, x, D(300), adopt_funded=True)
+        x.equity.assert_not_called()
+        source.poll.assert_not_called()
+
+    def test_fok_submission_recovers_immutable_limit_request_without_second_post(self):
+        with tempfile.TemporaryDirectory() as root:
+            x = BingXDemoExecution('key', 'secret', root+'/vst.sqlite', allocation=300,
+                source_client=None, source_address='test', trading_enabled=True)
+            x.verify_account_identity = Mock()
+            x.hedge_mode = Mock(return_value=False)
+            x.opening_parameters = Mock(return_value=dict(type='LIMIT', timeInForce='FOK', price='100.2'))
+            with patch.object(x, '_request', side_effect=[{}, TimeoutError('lost read')]) as requests:
+                with self.assertRaises(TimeoutError):
+                    x.submit('fok-recovery', 'BTC-USDT', 'BUY', D('.001'))
+                self.assertEqual(requests.call_args_list[0].args, ('POST', 'trade/order'))
+            x.opening_parameters.side_effect = AssertionError('must recover original request')
+            x.hedge_mode.side_effect = AssertionError('no new mode read during recovery')
+            with patch.object(x, '_request', return_value={'order': {'status': 'FILLED', 'avgPrice': '100.1'}}) as requests:
+                x.submit('fok-recovery', 'BTC-USDT', 'BUY', D('.001'))
+                requests.assert_called_once_with('GET', 'trade/order', symbol='BTC-USDT',
+                                                 clientOrderId=x.client_id('fok-recovery'))
+
     def make(self,**kwargs):
         return BingXDemoExecution('key','secret',':memory:',allocation=D('300'),
             source_client=None,source_address='test',expected_uid='123',**kwargs)
@@ -56,7 +128,7 @@ class DemoTests(unittest.TestCase):
         x=self.make(trading_enabled=True)
         for method,path in [('GET','user/positions'),('POST','trade/order'),
                             ('POST','trade/leverage'),('DELETE','trade/order')]:
-            response=io.BytesIO(json.dumps({'code':0,'data':{}}).encode())
+            response=io.BytesIO(json.dumps({'code':0,'data':[] if method == 'GET' else {}}).encode())
             with patch('research.trader_review.bingx_execution.urlopen',return_value=response) as request:
                 x._request(method,path,symbol='HYPE-USDT')
                 self.assertEqual(urlsplit(request.call_args.args[0].full_url).hostname,'open-api-vst.bingx.com')
@@ -102,7 +174,8 @@ class DemoTests(unittest.TestCase):
             params = dict(symbol=symbol, positionSide='SHORT', side='BUY', type='LIMIT',
                           quantity='0.2027', price='57920.0', timeInForce='GTC')
             order = dict(symbol=symbol, positionSide='SHORT', side='BUY', type='LIMIT',
-                         origQty='0.2027', executedQty='0.2027', price='57920.0', orderId=int(oid), status='FILLED')
+                         origQty='0.2027', executedQty='0.2027', price='57920.0',
+                         timeInForce='GTC', orderId=int(oid), status='FILLED')
             copy_db = sqlite3.connect(path)
             copier = HyperliquidBingXCopy(copy_db, x, 1)
             with copy_db:
@@ -189,11 +262,11 @@ class DemoTests(unittest.TestCase):
         with self.assertRaisesRegex(CopyBlocked,'pending_source_entry'):
             compile_contract(a,o+[pending],'BTC',300,r,observed_ms=1000,now_ms=1000)
 
-    def test_opposite_or_unknown_pending_order_remains_blocked(self):
+    def test_unknown_or_trigger_pending_order_remains_blocked(self):
         a,o,r=fixture()
         pending=dict(coin='BTC',oid=500,side='B',sz='20',limitPx='100',
                      reduceOnly=False,isTrigger=False,orderType='Limit',tif='Gtc')
-        for change in (dict(side='A'),dict(orderType='Stop Market'),dict(isTrigger=True)):
+        for change in (dict(side='unknown'),dict(orderType='Stop Market'),dict(isTrigger=True)):
             with self.subTest(change=change),self.assertRaisesRegex(CopyBlocked,'pending_source_entry'):
                 compile_contract(a,o+[{**pending,**change}],'BTC',300,r,
                     observed_ms=1000,now_ms=1000,copy_executed_entries_only=True)
@@ -270,6 +343,20 @@ class DemoTests(unittest.TestCase):
               (2,json.dumps(dict(base,orderId='second')),json.dumps(dict(oid=42,startPosition='.35')))]
         self.assertEqual(batch_executed_entries(db,rows),rows)
         db.close()
+
+    def test_live_batch_keeps_cross_trader_timestamp_order(self):
+        with sqlite3.connect(':memory:') as db:
+            db.execute('create table copy_plans(id text)')
+            def row(i, stamp, start, qty):
+                event = dict(orderId=str(i), positionId='short', side='SELL', action='OPEN',
+                             quantity=qty, price='61715', updatedAt=stamp)
+                return i, json.dumps(event), json.dumps(dict(oid=42, startPosition=start))
+
+            rows = [row(1, 1000, '.01707', '.13866'), row(2, 1000, '-.13866', '.00672'),
+                    row(3, 1001, '-.14538', '.01')]
+            first, later = batch_executed_entries(db, rows, same_timestamp=True)
+            self.assertEqual((first[0], D(json.loads(first[1])['quantity'])), (2, D('.14538')))
+            self.assertEqual(later, rows[2])
 
 
 if __name__=='__main__':unittest.main()

@@ -11,13 +11,12 @@ from pathlib import Path
 
 from .bingx_execution import BingXAPIError, BingXExecution, HyperliquidBingXCopy, ReconciliationRequired
 from .finmonster_feed import Observer
-from .hyperliquid_feed import FillObserver
+from .hyperliquid_feed import ADDRESS, FillObserver, PublicInfo
 from .full_copy_contract import CopyBlocked
 from .strict_bingx_copy import StrictBingXExecution
-from .hyperliquid_feed import PublicInfo
 
 
-def batch_executed_entries(db, rows):
+def batch_executed_entries(db, rows, *, same_timestamp=False):
     """Persist contiguous fills of one source order before any exchange write.
 
     A saved batch is immutable across restart, even when more fills arrive.
@@ -48,6 +47,7 @@ def batch_executed_entries(db, rows):
                 rid,body,source=rows[j]
                 nxt=json.loads(body); nf=json.loads(source) if source else {}
                 if (rid in saved or nxt['action']!='OPEN' or nxt['positionId']!=event['positionId']
+                        or (same_timestamp and nxt['updatedAt'] != event['updatedAt'])
                         or nxt['side']!=event['side'] or nf.get('oid')!=fill['oid']
                         or nxt['orderId'] in plans
                         or Decimal(str(nf.get('startPosition','NaN')))!=expected):break
@@ -67,17 +67,33 @@ def batch_executed_entries(db, rows):
     return result
 
 
-def cycle(source, copier, execution, *, min_equity=Decimal('100'), allowed_symbols=None, copy_allocation=None):
-    source.poll()
-    db = copier.db
+def synchronize(source, copier, execution):
+    execution.open_blocker = None
+    try:
+        source.poll()
+    except (OSError, ValueError, RuntimeError) as error:
+        execution.open_blocker = 'source_feed_unavailable'
+        print(json.dumps({'copy_status': 'source_unavailable',
+                          'source': getattr(source, 'address', None),
+                          'error_type': type(error).__name__}), flush=True)
+        # Previously committed fills remain trustworthy. Keep processing their
+        # reductions while fencing new exposure until the source is fresh.
+        return False
     if hasattr(execution, 'synchronize_exits'):
-        execution.open_blocker = None
         try:
-            execution.synchronize_exits(db)
-        except (CopyBlocked, ReconciliationRequired, BingXAPIError) as error:
-            execution.open_blocker = str(error)
-            print(json.dumps({'copy_status': 'protection_blocked', 'error': str(error)}), flush=True)
-    rows = db.execute(
+            execution.synchronize_exits(copier.db)
+        except (OSError, ValueError, RuntimeError) as error:
+            execution.open_blocker = (str(error) if isinstance(error, (CopyBlocked, ReconciliationRequired))
+                                      else 'protection_sync_unavailable')
+            print(json.dumps({'copy_status': 'protection_blocked',
+                              'reason': execution.open_blocker,
+                              'error_type': type(error).__name__}), flush=True)
+            return False
+    return True
+
+
+def pending_rows(db):
+    return db.execute(
         """SELECT o.rowid, o.payload, f.payload FROM observations o
            LEFT JOIN hl_fills f ON f.id = substr(o.order_id, 4, length(o.order_id) -
                CASE WHEN o.order_id LIKE '%:close' THEN 9 ELSE 8 END)
@@ -85,10 +101,26 @@ def cycle(source, copier, execution, *, min_equity=Decimal('100'), allowed_symbo
                (SELECT cast(value AS INTEGER) FROM meta WHERE key='bingx_copy_row'), 0)
            ORDER BY o.rowid"""
     ).fetchall()
-    if getattr(execution, 'copy_executed_entries_only', False):
-        rows = batch_executed_entries(db, rows)
+
+
+def cycle(source, copier, execution, *, min_equity=Decimal('100'), allowed_symbols=None,
+          copy_allocation=None, prepared_rows=None):
+    db = copier.db
+    if prepared_rows is None:
+        synchronize(source, copier, execution)
+        rows = pending_rows(db)
+    else:
+        rows = prepared_rows
+    if prepared_rows is None and getattr(execution, 'copy_executed_entries_only', False):
+        rows = batch_executed_entries(db, rows, same_timestamp=execution.environment == 'live')
     for rowid, payload, raw in rows:
         event = json.loads(payload)
+        if db.execute('SELECT 1 FROM copied_signals WHERE id=?', (event['orderId'],)).fetchone():
+            # The fill + local position were committed atomically before a
+            # possible crash. Advancing only the consumer cursor needs no API.
+            with db:
+                db.execute("INSERT OR REPLACE INTO meta VALUES ('bingx_copy_row',?)", (str(rowid),))
+            continue
         if copier.skip_stale_entry(event):
             with db:
                 db.execute("INSERT OR REPLACE INTO meta VALUES ('bingx_copy_row',?)", (str(rowid),))
@@ -109,11 +141,22 @@ def cycle(source, copier, execution, *, min_equity=Decimal('100'), allowed_symbo
             ":prebaseline:" not in event["positionId"] or seed or managed or planned
         ):
             symbol = event["symbol"][:-4] + "-USDT"
+            skip_reason = None
             if allowed_symbols is not None and symbol not in allowed_symbols and not managed and not planned:
+                skip_reason = 'symbol_not_selected'
+            if (event['action'] == 'OPEN'
+                    and not execution.needs_reconciliation(event['orderId'])):
+                equity = execution.equity()
+                if not equity.is_finite() or equity < min_equity:
+                    skip_reason = 'account_equity_below_entry_threshold'
+            if (event['action'] == 'OPEN' and not managed and not planned
+                    and getattr(execution, 'peer_journals', ()) and execution.peer_owns(symbol)):
+                skip_reason = 'symbol_reserved_by_another_trader'
+            if skip_reason:
                 with db:
                     db.execute("INSERT OR IGNORE INTO copy_skips VALUES (?,?,?,?,?)",
                                (event['orderId'], event['updatedAt'], time.time_ns() // 1_000_000,
-                                'symbol_not_selected', json.dumps(event, sort_keys=True)))
+                                skip_reason, json.dumps(event, sort_keys=True)))
                     db.execute("INSERT OR REPLACE INTO meta VALUES ('bingx_copy_row',?)", (str(rowid),))
                 continue
             contracts = execution._request("GET", "quote/contracts", symbol=symbol)
@@ -149,8 +192,14 @@ def cycle(source, copier, execution, *, min_equity=Decimal('100'), allowed_symbo
                 if not equity.is_finite() or equity < min_equity:
                     # A signal seen before funding must never be replayed after funding.
                     with db:
+                        db.execute('INSERT OR IGNORE INTO copy_skips VALUES (?,?,?,?,?)',
+                                   (event['orderId'], event['updatedAt'], time.time_ns() // 1_000_000,
+                                    'account_equity_below_entry_threshold', json.dumps(event, sort_keys=True)))
                         db.execute("INSERT OR REPLACE INTO meta VALUES ('bingx_copy_row',?)", (str(rowid),))
                     continue
+                live_allocation = getattr(execution, 'live_allocation', None)
+                if live_allocation is not None:
+                    equity = min(equity, live_allocation)
                 ratio = equity / source_equity
                 if copy_allocation is not None and hasattr(execution, 'copy_ratio'):
                     ratio = execution.copy_ratio(account, equity)
@@ -177,19 +226,85 @@ def cycle(source, copier, execution, *, min_equity=Decimal('100'), allowed_symbo
             db.execute("INSERT OR REPLACE INTO meta VALUES ('bingx_copy_row',?)", (str(rowid),))
 
 
+def cycle_sources(sources, *, min_equity, allowed_symbols):
+    events = []
+    unavailable = False
+    for idx, (source, copier, execution) in enumerate(sources):
+        try:
+            if synchronize(source, copier, execution) is False:
+                unavailable = True
+        except (OSError, ValueError, RuntimeError) as error:
+            unavailable = True
+            print(json.dumps({'copy_status': 'source_unavailable', 'source': source.address,
+                              'error_type': type(error).__name__}), flush=True)
+            # Do not discard reductions already committed by earlier polls.
+        rows = pending_rows(copier.db)
+        if getattr(execution, 'copy_executed_entries_only', False):
+            rows = batch_executed_entries(copier.db, rows, same_timestamp=True)
+        for row in rows:
+            events.append((json.loads(row[1])['updatedAt'], idx, row))
+    def pending_close(db):
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='copy_close_attempts'").fetchone():
+            return False
+        return bool(db.execute('SELECT 1 FROM copy_close_attempts a LEFT JOIN copied_signals s '
+                               'ON s.id=a.root_id WHERE s.id IS NULL LIMIT 1').fetchone())
+    unresolved = any(
+        copier.db.execute('SELECT 1 FROM copy_entry_children WHERE adopted=0 LIMIT 1').fetchone()
+        or copier.db.execute('SELECT 1 FROM copy_exit_dispatch WHERE result IS NULL LIMIT 1').fetchone()
+        or pending_close(copier.db)
+        for _, copier, _ in sources
+    )
+    if unavailable or unresolved:
+        for _, _, execution in sources:
+            execution.open_blocker = ('another_copy_operation_requires_reconciliation' if unresolved
+                                      else 'another_trader_sync_unavailable')
+    # Preserve each source journal's ordering for equal timestamps.
+    failed_sources = set()
+    for _, idx, row in sorted(events, key=lambda item: (item[0], item[1], item[2][0])):
+        if idx in failed_sources:
+            continue  # Never advance a source cursor past its failed operation.
+        source, copier, execution = sources[idx]
+        try:
+            cycle(source, copier, execution, min_equity=min_equity, allowed_symbols=allowed_symbols,
+                  prepared_rows=[row])
+        except (OSError, ValueError, RuntimeError) as error:
+            failed_sources.add(idx)
+            # One source's uncertain operation must fence new exposure across
+            # the account, but must not starve another source's reductions.
+            for _, _, runner in sources:
+                runner.open_blocker = 'another_copy_operation_requires_reconciliation'
+            print(json.dumps({'copy_status': 'source_event_blocked', 'source': source.address,
+                              'error_type': type(error).__name__}), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", required=True, type=Path)
     parser.add_argument("--address", required=True)
+    parser.add_argument("--additional-address", action="append", default=[],
+                        help="Add a public trader to the same live allocation")
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--enable-orders", action="store_true")
     parser.add_argument("--copy-add-once", action="store_true")
     parser.add_argument("--min-equity", type=Decimal, default=Decimal('100'),
                         help="Minimum actual account equity for a new entry; default 100 USDT")
+    allocation = parser.add_mutually_exclusive_group()
+    allocation.add_argument("--allocation", type=Decimal,
+                        help="Maximum capital used to size live copies and estimate initial margin (USDT)")
+    allocation.add_argument("--use-account-equity", action="store_true",
+                            help="Size new copies and cap combined initial margin using current live account equity")
     parser.add_argument("--symbols", nargs='+', help="Optional BingX symbols allowed for new positions")
     args = parser.parse_args()
+    addresses = [a.lower() for a in [args.address, *args.additional_address]]
+    if any(not ADDRESS.fullmatch(a) for a in addresses) or len(set(addresses)) != len(addresses):
+        parser.error('Trader addresses must be distinct valid public addresses')
+    if args.additional_address and ((args.allocation is None and not args.use_account_equity)
+                                    or args.copy_add_once):
+        parser.error('Multiple traders require a shared allocation and fresh entries only')
     if not args.min_equity.is_finite() or args.min_equity < Decimal('10'):
         parser.error('--min-equity must be finite and at least 10 USDT')
+    if args.allocation is not None and (not args.allocation.is_finite() or args.allocation < Decimal('10')):
+        parser.error('--allocation must be finite and at least 10 USDT')
     if args.symbols and any(not re.fullmatch(r'[A-Z0-9]+-USDT', s) for s in args.symbols):
         parser.error('--symbols must use the form BTC-USDT')
     if args.db.name != "hyperliquid-bingx-live.sqlite":
@@ -200,7 +315,8 @@ def main():
         execution = StrictBingXExecution(
             os.environ['BINGX_API_KEY'], os.environ['BINGX_API_SECRET'], args.db,
             trading_enabled=True, source_client=PublicInfo(), source_address=args.address,
-            expected_uid=os.environ['BINGX_ACCOUNT_UID'])
+            expected_uid=os.environ['BINGX_ACCOUNT_UID'], live_allocation=args.allocation,
+            use_account_equity=args.use_account_equity)
     else:
         execution = BingXExecution(os.environ['BINGX_API_KEY'], os.environ['BINGX_API_SECRET'],
                                    ':memory:', trading_enabled=False)
@@ -214,21 +330,43 @@ def main():
             time.sleep(60)
     with args.db.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        observer = Observer(args.db, args.address.lower(), "Hyperliquid BingX copy")
-        source = FillObserver(observer.db, args.address)
-        copier = HyperliquidBingXCopy(observer.db, execution, time.time_ns() // 1_000_000)
+        paths = [args.db, *(args.db.with_name(f'{args.db.stem}-{a[2:]}{args.db.suffix}')
+                            for a in addresses[1:])]
+        workers = []
+        for index, (address, path) in enumerate(zip(addresses, paths)):
+            runner = execution if index == 0 else StrictBingXExecution(
+                os.environ['BINGX_API_KEY'], os.environ['BINGX_API_SECRET'], path, trading_enabled=True,
+                source_client=PublicInfo(), source_address=address,
+                expected_uid=execution.expected_uid, live_allocation=args.allocation,
+                use_account_equity=args.use_account_equity)
+            observer = Observer(path, address, "Hyperliquid BingX copy")
+            source = FillObserver(observer.db, address)
+            copier = HyperliquidBingXCopy(observer.db, runner, time.time_ns() // 1_000_000)
+            runner.peer_journals = tuple(other for other in paths if other != path)
+            workers.append((source, copier, runner))
         if args.copy_add_once:
-            copier.arm_add_once(time.time_ns() // 1_000_000)
+            workers[0][1].arm_add_once(time.time_ns() // 1_000_000)
         from .late_entry_probe import start_probe
         start_probe(args.db)
+        from .bingx_account_stream import AccountOrderStream
+        account_stream = AccountOrderStream(execution, paths[0])
+        for _, _, runner in workers:
+            runner.account_stream = account_stream
+            runner.event_journal_path = paths[0]
+        account_stream.start()
+        from .copy_health import start_health
+        start_health(execution, paths)
         while True:
             try:
-                cycle(source, copier, execution, min_equity=args.min_equity,
-                      allowed_symbols=frozenset(args.symbols) if args.symbols else None)
-            except (BingXAPIError, ReconciliationRequired, CopyBlocked) as error:
+                allowed = frozenset(args.symbols) if args.symbols else None
+                if len(workers) == 1:
+                    cycle(*workers[0], min_equity=args.min_equity, allowed_symbols=allowed)
+                else:
+                    cycle_sources(workers, min_equity=args.min_equity, allowed_symbols=allowed)
+            except (OSError, ValueError, RuntimeError) as error:
                 # Keep polling, but do not advance the failed signal, alter the
                 # position journal, or send another POST for its client ID.
-                print(json.dumps({"copy_status": "blocked", "error": str(error)}), flush=True)
+                print(json.dumps({"copy_status": "blocked", "error_type": type(error).__name__}), flush=True)
                 if args.once:
                     raise
             if args.once:

@@ -5,6 +5,7 @@ import math
 import re
 import time
 import urllib.request
+from decimal import Decimal
 from .finmonster_feed import canonical
 
 ADDRESS = re.compile(r'0x[0-9a-fA-F]{40}')
@@ -24,10 +25,50 @@ class PublicInfo:
 def finite(value, positive=False):
     if isinstance(value, bool):
         raise ValueError('Invalid number')
-    result = float(value)
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError('Invalid number') from None
     if not math.isfinite(result) or (positive and result <= 0):
         raise ValueError('Invalid number')
     return result
+
+
+def exact_number(value, positive=False):
+    finite(value, positive)
+    return Decimal(str(value))
+
+
+def position_after(fill):
+    if fill['side'] not in ('B', 'A'):
+        raise ValueError('Unknown fill side')
+    return exact_number(fill['startPosition']) + (1 if fill['side'] == 'B' else -1) * exact_number(fill['sz'], True)
+
+
+def exact_cursor_positions(db, saved):
+    if not saved:
+        return {}
+    if 'exact_positions' in saved:
+        return {coin: str(exact_number(value)) for coin, value in saved['exact_positions'].items()}
+    # Reconstruct legacy floating-point totals from already committed raw
+    # executions, without polling/replaying historical signals or moving cutover.
+    legacy = saved.get('positions', {})
+    restored = {}
+    if legacy:
+        for (payload,) in db.execute('SELECT payload FROM hl_fills ORDER BY rowid DESC'):
+            fill = json.loads(payload)
+            coin = fill['coin']
+            if coin not in legacy or coin in restored:
+                continue
+            value = position_after(fill)
+            if not math.isclose(float(value), finite(legacy[coin]), rel_tol=1e-8, abs_tol=1e-8):
+                raise ValueError('Legacy source cursor differs from its committed executions')
+            restored[coin] = str(value)
+            if len(restored) == len(legacy):
+                break
+        if len(restored) != len(legacy):
+            raise ValueError('Legacy source cursor lacks exact execution provenance')
+    return restored
 
 
 def normalize(fill, epochs, now):
@@ -40,7 +81,10 @@ def normalize(fill, epochs, now):
     side = {'B': 1, 'A': -1}.get(fill['side'])
     if side is None:
         raise ValueError('Unknown fill side')
-    qty, price, start = finite(fill['sz'], True), finite(fill['px'], True), finite(fill['startPosition'])
+    finite(fill['sz'], True)
+    price = finite(fill['px'], True)
+    finite(fill['startPosition'])
+    qty, start = Decimal(str(fill['sz'])), Decimal(str(fill['startPosition']))
     fid = f"hl:{coin}:{stamp}:{fill['tid']}"
     before_side = 1 if start > 0 else -1 if start < 0 else 0
     output = []
@@ -49,7 +93,7 @@ def normalize(fill, epochs, now):
         epoch = epochs.get(coin, f'{coin}:prebaseline:{before_side}')
         output.append(dict(orderId=fid+':close', positionId=epoch, symbol=coin+'USDT',
             side='BUY' if side == 1 else 'SELL', action='CLOSE', status='Filled',
-            updatedAt=stamp, quantity=close, price=price))
+            updatedAt=stamp, quantity=float(close), price=price))
         qty -= close
         if close >= abs(start):
             epochs.pop(coin, None)
@@ -60,8 +104,8 @@ def normalize(fill, epochs, now):
             epochs.setdefault(coin, f'{coin}:prebaseline:{side}')
         output.append(dict(orderId=fid+':open', positionId=epochs[coin], symbol=coin+'USDT',
             side='BUY' if side == 1 else 'SELL', action='OPEN', status='Filled',
-            updatedAt=stamp, quantity=qty, price=price,
-            sourcePositionAfter=abs(start + (1 if side == 1 else -1)*finite(fill['sz'], True))))
+            updatedAt=stamp, quantity=float(qty), price=price,
+            sourcePositionAfter=float(abs(start + side * Decimal(str(fill['sz']))))))
     return output
 
 
@@ -76,11 +120,9 @@ def ordered_fills(fills):
         if len(pending) == 1 or not re.fullmatch(r'[A-Z0-9]+', key[1]):
             result.extend(pending)
             continue
-        def before(f): return finite(f['startPosition'])
-        def after(f):
-            if f['side'] not in ('B', 'A'): raise ValueError('Unknown fill side')
-            return before(f) + (1 if f['side'] == 'B' else -1)*finite(f['sz'], True)
-        def same(a,b): return math.isclose(a,b,rel_tol=1e-8,abs_tol=1e-8)
+        def before(f): return exact_number(f['startPosition'])
+        def after(f): return position_after(f)
+        def same(a,b): return a == b
         starts = [f for f in pending if not any(g is not f and same(after(g),before(f)) for g in pending)]
         if len(starts) != 1:
             raise ValueError('Ambiguous simultaneous source fills')
@@ -117,6 +159,24 @@ class FillObserver:
         fills = self.client.get('userFillsByTime', user=self.address, startTime=start, endTime=now)
         if not isinstance(fills, list) or len(fills) >= 2000:
             raise ValueError('Invalid or capped fill history; refusing cursor advance')
+        # Validate before identity lookup/sorting. KeyError/TypeError escape
+        # the worker's recoverable API-error boundary and would kill polling.
+        for fill in fills:
+            if (not isinstance(fill, dict)
+                    or not {'coin', 'time', 'tid'}.issubset(fill)
+                    or not isinstance(fill['coin'], str) or not fill['coin']
+                    or type(fill['time']) is not int or not 0 < fill['time'] <= now + 1000
+                    or isinstance(fill['tid'], bool)
+                    or not isinstance(fill['tid'], (str, int))
+                    or not re.fullmatch(r'[0-9]+', str(fill['tid']))):
+                raise ValueError('Malformed source fill; refusing cursor advance')
+            if re.fullmatch(r'[A-Z0-9]+', fill['coin']):
+                if (not {'startPosition', 'sz', 'side', 'px'}.issubset(fill)
+                        or fill['side'] not in ('B', 'A')):
+                    raise ValueError('Malformed source execution; refusing cursor advance')
+                exact_number(fill['startPosition'])
+                exact_number(fill['sz'], True)
+                exact_number(fill['px'], True)
         # An overlapping anchor proves continuity; never silently resume over a history gap.
         def identity(f):
             return f"{f['coin']}:{f['time']}:{f['tid']}"
@@ -124,7 +184,7 @@ class FillObserver:
             raise ValueError('Source history gap; refusing cursor advance')
         epochs = dict(saved.get('epochs', {})) if saved else {}
         baseline_ms = saved.get('baseline_ms', now) if saved else now
-        expected = dict(saved.get('positions', {})) if saved else {}
+        expected = exact_cursor_positions(self.db, saved)
         prepared = []
         for fill in ordered_fills(fills):
             fid = identity(fill)
@@ -132,15 +192,16 @@ class FillObserver:
                 continue
             coin = fill['coin']
             if re.fullmatch(r'[A-Z0-9]+', coin):
-                before = finite(fill['startPosition'])
-                if coin in expected and not math.isclose(before, expected[coin], rel_tol=1e-8, abs_tol=1e-8):
+                before = exact_number(fill['startPosition'])
+                if coin in expected and before != exact_number(expected[coin]):
                     raise ValueError('Source position discontinuity; refusing cursor advance')
-                expected[coin] = before + (1 if fill['side'] == 'B' else -1)*finite(fill['sz'], True)
+                expected[coin] = str(position_after(fill))
             orders = normalize(fill, epochs, now)
             prepared.append((fid, fill, orders))
         latest = max(fills, key=lambda f:(f['time'],int(f['tid']),f['coin'])) if fills else None
         cursor = dict(time=latest['time'] if latest else now,
-                      anchor=identity(latest) if latest else None, epochs=epochs, baseline_ms=baseline_ms, positions=expected)
+                      anchor=identity(latest) if latest else None, epochs=epochs, baseline_ms=baseline_ms,
+                      positions={coin: float(value) for coin, value in expected.items()}, exact_positions=expected)
         with self.db:
             for fid, fill, orders in prepared:
                 self.db.execute('INSERT INTO hl_fills VALUES(?,?,?)',(fid,fill['time'],canonical(fill)))

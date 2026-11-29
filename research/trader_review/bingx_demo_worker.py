@@ -12,7 +12,7 @@ import sqlite3
 import time
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 
-from .bingx_execution import EntryUnfilled, HyperliquidBingXCopy, ReconciliationRequired, require_entry_deadline
+from .bingx_execution import EntryUnfilled, HyperliquidBingXCopy, ReconciliationRequired, require_entry_deadline, balance_equity
 from .bingx_copy_worker import cycle
 from .finmonster_feed import Observer
 from .full_copy_contract import CopyBlocked, number
@@ -49,7 +49,7 @@ class BingXDemoExecution(StrictBingXExecution):
 
     def equity(self):
         rows = self._request('GET', 'user/balance', version=3)
-        return next(Decimal(str(r['equity'])) for r in rows if r['asset'] in ('VST','USDT'))
+        return balance_equity(rows, ('VST', 'USDT'))
 
     def contract_capital(self):
         # A spending allocation from actual VST funds, never a fake account balance.
@@ -68,11 +68,18 @@ class BingXDemoExecution(StrictBingXExecution):
     def opening_parameters(self, signal_id, symbol, side, quantity, deadline_ms):
         if self.has_submission(signal_id):
             return super().opening_parameters(signal_id, symbol, side, quantity, deadline_ms)
-        # Cross mode uses the exchange wallet as collateral. Bound the total
-        # position sizing to this allocation rather than its 100,000 VST balance.
+        # Bound all positions to the demo allocation. An isolated position
+        # can retain more collateral than its current mark notional / leverage.
         positions = self._request('GET', 'user/positions')
-        used = sum((abs(Decimal(str(p['positionAmt']))) * Decimal(str(p['markPrice'])) /
-                    Decimal(str(p['leverage'])) for p in positions), Decimal(0))
+        used = Decimal(0)
+        for position in positions:
+            size = abs(number(position['positionAmt']))
+            if not size:
+                continue
+            margin = size * number(position['markPrice'], positive=True) / number(position['leverage'], positive=True)
+            if position.get('isolated') is True:
+                margin = max(margin, number(position.get('initialMargin'), positive=True))
+            used += margin
         rules = self._rules(symbol)
         account = self.source_client.get('clearinghouseState', user=self.source_address)
         source = next(p['position'] for p in account['assetPositions']
@@ -95,7 +102,7 @@ class BingXDemoExecution(StrictBingXExecution):
         return dict(type='LIMIT', timeInForce='FOK', price=format(price, 'f'))
 
     def check_entry_result(self, signal_id, symbol, order):
-        client_id = hashlib.sha256(signal_id.encode()).hexdigest()[:40]
+        client_id = self.client_id(signal_id)
         with sqlite3.connect(self.journal_path) as db:
             params = json.loads(db.execute('SELECT parameters FROM bingx_submissions WHERE client_id=?',
                                            (client_id,)).fetchone()[0])
@@ -191,6 +198,36 @@ def seed_snapshot(source, copier, execution):
         db.execute("UPDATE meta SET value='complete' WHERE key='demo_seed_state'")
 
 
+def confirm_demo_funding(source, copier, execution, allocation, *, adopt_funded=False):
+    """Adopt an existing flat VST account without resetting its real balance."""
+    execution.verify_account_identity()
+    actual = execution.equity()
+    if actual < allocation or (not adopt_funded and actual != allocation):
+        return False
+    db = copier.db
+    for table in ('bingx_submissions', 'copied_positions', 'copy_exit_dispatch',
+                  'copy_exit_orders', 'copy_plans'):
+        if db.execute('SELECT 1 FROM ' + table + ' LIMIT 1').fetchone():
+            raise ReconciliationRequired('Cannot adopt VST funds over an existing trading journal')
+    if execution._request('GET', 'user/positions') or execution._orders(None):
+        raise CopyBlocked('initial_demo_funding_requires_empty_exchange_account')
+    # Baseline the new source only after signed balance and flat-account checks.
+    # Historical observations remain auditable but can never become new orders.
+    source.poll()
+    start = time.time_ns() // 1_000_000
+    with db:
+        db.execute("INSERT OR REPLACE INTO meta VALUES ('demo_funding_verified',?)",
+                   (json.dumps({'actual_equity': str(actual), 'allocation': str(allocation),
+                                'adopted_existing_funds': adopt_funded, 'time_ms': start}),))
+        db.execute('UPDATE copy_cutover SET ms=? WHERE id=1', (start,))
+    copier.cutover_ms = start
+    print(json.dumps({'mode': 'BINGX_VST', 'status': 'funding_confirmed_waiting_for_new_entry',
+                      'source': source.address, 'account_uid_verified': True,
+                      'actual_exchange_equity': str(actual), 'allocation_from_vst': str(allocation),
+                      'exchange_positions': 0, 'exchange_open_orders': 0}), flush=True)
+    return True
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--db',required=True,type=Path)
@@ -199,6 +236,8 @@ def main():
     parser.add_argument('--uid',required=True)
     parser.add_argument('--seed-current',action='store_true')
     parser.add_argument('--once',action='store_true')
+    parser.add_argument('--adopt-funded-account',action='store_true',
+                        help='Use existing ACTUAL VST funds above the allocation after UID and flat-account verification')
     args=parser.parse_args()
     if args.seed_current:
         parser.error('Existing source positions must not be copied; wait for a new entry')
@@ -225,21 +264,10 @@ def main():
         funding = observer.db.execute("SELECT value FROM meta WHERE key='demo_funding_verified'").fetchone()
         if not funding:
             while True:
-                actual = execution.equity()
-                if actual == args.allocation:
-                    if execution._request('GET','user/positions') or execution._orders(None):
-                        raise CopyBlocked('initial_demo_funding_requires_empty_exchange_account')
-                    # Do not replay fills that occurred while funding was pending.
-                    source.poll()
-                    start = time.time_ns()//1_000_000
-                    with observer.db:
-                        observer.db.execute("INSERT OR REPLACE INTO meta VALUES ('demo_funding_verified',?)",
-                            (json.dumps({'actual_equity':str(actual),'time_ms':start}),))
-                        observer.db.execute('UPDATE copy_cutover SET ms=? WHERE id=1',(start,))
-                    copier.cutover_ms = start
-                    print(json.dumps({'mode':'BINGX_VST','status':'funding_confirmed_waiting_for_new_entry',
-                                      'actual_exchange_equity':str(actual)}),flush=True)
+                if confirm_demo_funding(source, copier, execution, args.allocation,
+                                        adopt_funded=args.adopt_funded_account):
                     break
+                actual = execution.equity()
                 print(json.dumps({'mode':'BINGX_VST','status':'paused_until_actual_300_vst_funding',
                                   'actual_exchange_equity':str(actual),'required_equity':str(args.allocation)}),flush=True)
                 if args.once:return
@@ -253,6 +281,8 @@ def main():
                 # Keep diagnostics accessible, while sending no further orders.
                 if args.once:raise
                 while True:time.sleep(30)
+        from .copy_health import start_health
+        start_health(execution, [args.db])
         while True:
             try:
                 cycle(source,copier,execution,min_equity=Decimal('10'),copy_allocation=args.allocation)

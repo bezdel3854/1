@@ -6,7 +6,7 @@ import json
 import re
 import sqlite3
 import time
-from decimal import Decimal, ROUND_CEILING, ROUND_DOWN
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_DOWN
 from urllib.parse import urlencode, quote
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
@@ -34,10 +34,100 @@ class EntryExpired(RuntimeError):
 class EntryUnfilled(RuntimeError):
     """The exchange confirmed an immediate entry ended with zero execution."""
 
+    def __init__(self, message='', *, reason='entry_price_limit_not_filled'):
+        super().__init__(message)
+        self.reason = reason
+
 
 def require_entry_deadline(deadline_ms):
     if deadline_ms is not None and time.time_ns() // 1_000_000 >= deadline_ms:
         raise EntryExpired('source entry exceeded 30 second deadline')
+
+
+def balance_row(balances, assets):
+    if not isinstance(balances, list) or any(not isinstance(row, dict) for row in balances):
+        raise ValueError('Invalid exchange balance response')
+    rows = [row for row in balances if row.get('asset') in assets]
+    if len(rows) != 1:
+        raise ValueError('Missing or ambiguous exchange balance')
+    return rows[0]
+
+
+def balance_equity(balances, assets):
+    value = balance_row(balances, assets).get('equity')
+    try:
+        equity = Decimal(str(value)) if not isinstance(value, bool) else Decimal('NaN')
+    except (InvalidOperation, TypeError, ValueError):
+        raise ValueError('Invalid exchange equity') from None
+    if not equity.is_finite() or equity < 0:
+        raise ValueError('Invalid exchange equity')
+    return equity
+
+
+def read_number(value, *, positive=False):
+    try:
+        result = Decimal(str(value)) if not isinstance(value, bool) else Decimal('NaN')
+    except (InvalidOperation, TypeError, ValueError):
+        raise ValueError('Malformed BingX numeric field') from None
+    if not result.is_finite() or (positive and result <= 0):
+        raise ValueError('Malformed BingX numeric field')
+    return result
+
+
+def validate_read_data(path, data, symbol=None):
+    """Reject malformed successful reads before callers index their fields."""
+    if path in ('user/positions', 'quote/contracts'):
+        if not isinstance(data, list) or any(not isinstance(row, dict) for row in data):
+            raise ValueError('Malformed BingX list response')
+        for row in data:
+            if path == 'user/positions':
+                if read_number(row.get('positionAmt')):
+                    if (not isinstance(row.get('symbol'), str)
+                            or row.get('positionSide') not in ('LONG', 'SHORT', 'BOTH')):
+                        raise ValueError('Malformed BingX position')
+                    read_number(row.get('availableAmt'))
+            else:
+                if not isinstance(row.get('symbol'), str):
+                    raise ValueError('Malformed BingX contract')
+                if symbol and row['symbol'] != symbol:
+                    continue  # Other contracts' sizing fields are not used.
+                for key in ('quantityPrecision', 'pricePrecision'):
+                    value = row.get(key)
+                    if isinstance(value, bool) or not isinstance(value, (str, int)) or not str(value).isdigit():
+                        raise ValueError('Malformed BingX contract precision')
+                for key in ('tradeMinQuantity', 'tradeMinUSDT'):
+                    if read_number(row.get(key)) < 0:
+                        raise ValueError('Malformed BingX contract minimum')
+    elif path == 'quote/premiumIndex':
+        rows = data if isinstance(data, list) else [data]
+        if not rows or any(not isinstance(row, dict) for row in rows):
+            raise ValueError('Malformed BingX mark price response')
+        for row in rows:
+            if not isinstance(data, list) or not symbol or row.get('symbol') == symbol:
+                read_number(row.get('markPrice'), positive=True)
+        if isinstance(data, dict) and symbol and data.get('symbol', symbol) != symbol:
+            raise ValueError('BingX mark price differs from requested symbol')
+        if isinstance(data, list) and symbol and not any(row.get('symbol') == symbol for row in rows):
+            raise ValueError('BingX mark price missing for requested symbol')
+    elif path == 'trade/openOrders':
+        rows = data.get('orders') if isinstance(data, dict) else data
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            raise ValueError('Malformed BingX open orders response')
+    elif path in ('uid', 'positionSide/dual', 'trade/leverage', 'trade/marginType', 'quote/price', 'trade/order'):
+        if not isinstance(data, dict):
+            raise ValueError('Malformed BingX object response')
+        if path == 'quote/price':
+            if symbol and data.get('symbol', symbol) != symbol:
+                raise ValueError('BingX price differs from requested symbol')
+            read_number(data.get('price'), positive=True)
+        elif path == 'trade/order':
+            order = data.get('order', data)
+            if not isinstance(order, dict) or not isinstance(order.get('status'), str):
+                raise ValueError('Malformed BingX order response')
+            if ((order['status'] not in ('NEW', 'PENDING') or 'executedQty' in order)
+                    and read_number(order.get('executedQty')) < 0):
+                raise ValueError('Malformed BingX order execution')
+    return data
 
 
 class BingXExecution:
@@ -111,6 +201,11 @@ class BingXExecution:
                 result = json.load(error)
             except (ValueError, TypeError):
                 raise RuntimeError(f"BingX HTTP {error.code}; response unavailable") from None
+        if (not isinstance(result, dict) or type(result.get('code')) is not int
+                or (result['code'] == 0 and 'data' not in result)):
+            # A malformed response to a write is an UNKNOWN outcome. Keep
+            # its durable claim and let the worker reconcile, never repost.
+            raise ValueError('Malformed BingX API response')
         if result["code"] != 0:
             message = str(result.get("msg", "No API error description"))
             # The exchange message is untrusted; never log request credentials.
@@ -118,11 +213,12 @@ class BingXExecution:
                 if private:
                     message = message.replace(private, "[REDACTED]")
             raise BingXAPIError(result["code"], message[:1000])
-        return result["data"]
+        data = result['data']
+        return validate_read_data(path, data, parameters.get('symbol')) if method == 'GET' else data
 
     def equity(self):
         balances = self._request("GET", "user/balance", version=3)
-        return next(Decimal(row["equity"]) for row in balances if row["asset"] == "USDT")
+        return balance_equity(balances, ('USDT',))
 
     def verify_position(self, symbol, direction, expected, closing_quantity):
         positions = self._request("GET", "user/positions", symbol=symbol)
@@ -141,27 +237,42 @@ class BingXExecution:
         return self._request("GET", "trade/order", symbol=symbol, clientOrderId=client_id)
 
     def hedge_mode(self):
-        value = self._request("GET", "positionSide/dual", version=1)["dualSidePosition"]
-        if value not in (True, False, 'true', 'false'):
+        value = self._request("GET", "positionSide/dual", version=1).get('dualSidePosition')
+        if not (type(value) is bool or (isinstance(value, str) and value in ('true', 'false'))):
             raise ValueError("Unknown BingX position mode")
         return value is True or value == 'true'
 
+    def client_id(self, signal_id):
+        legacy = hashlib.sha256(signal_id.encode()).hexdigest()[:40]
+        source = getattr(self, 'source_address', None)
+        if not source:
+            return legacy
+        # Different followed wallets can be counterparties to the same public
+        # trade. Their time/coin/tid signal IDs must not share a BingX client ID.
+        # Previously sent orders retain their original ID for reconciliation.
+        with sqlite3.connect(self.journal_path) as db:
+            if db.execute('SELECT 1 FROM bingx_submissions WHERE client_id=?', (legacy,)).fetchone():
+                return legacy
+        return hashlib.sha256(f'{self.environment}:{source.lower()}:{signal_id}'.encode()).hexdigest()[:40]
+
     def has_submission(self, signal_id):
-        client_id = hashlib.sha256(signal_id.encode()).hexdigest()[:40]
+        client_id = self.client_id(signal_id)
         with sqlite3.connect(self.journal_path) as journal:
             return bool(journal.execute(
                 'SELECT 1 FROM bingx_submissions WHERE client_id=?', (client_id,)
             ).fetchone())
 
     def needs_reconciliation(self, signal_id):
-        client_id = hashlib.sha256(signal_id.encode()).hexdigest()[:40]
+        client_id = self.client_id(signal_id)
         with sqlite3.connect(self.journal_path) as journal:
             row = journal.execute('SELECT e.code FROM bingx_submissions s LEFT JOIN '
                                   'bingx_submission_errors e ON e.client_id=s.client_id '
                                   'WHERE s.client_id=?', (client_id,)).fetchone()
         # Only explicit, definitive rejections can expire. Timeouts, system
         # errors and accepted orders remain fenced until reconciled.
-        return bool(row and row[0] not in {109400, 109425, 101400, 101204, 101206, 100421})
+        # 101400 can also mean duplicate clientOrderID: an earlier order may
+        # exist, so it must remain recoverable by its immutable client ID.
+        return bool(row and row[0] not in {109400, 109425, 101204, 101206, 100421})
 
     def submit(self, signal_id, symbol, side, quantity, *, reduce_only=False, deadline_ms=None):
         if not self.trading_enabled:
@@ -169,7 +280,29 @@ class BingXExecution:
         if not signal_id or side not in {"BUY", "SELL"} or not quantity.is_finite() or quantity <= 0:
             raise ValueError("Order requires a signal ID, valid side and positive quantity")
 
-        client_id = hashlib.sha256(signal_id.encode()).hexdigest()[:40]
+        client_id = self.client_id(signal_id)
+        with sqlite3.connect(self.journal_path) as journal:
+            saved = journal.execute('SELECT parameters FROM bingx_submissions WHERE client_id=?', (client_id,)).fetchone()
+            rejected = journal.execute('SELECT code,message FROM bingx_submission_errors WHERE client_id=?', (client_id,)).fetchone()
+        if saved:
+            params = json.loads(saved[0])
+            expected_position = 'LONG' if (side == 'BUY') != reduce_only else 'SHORT'
+            saved_kind_valid = (params.get('type') == 'MARKET' or
+                (self.environment == 'demo' and not reduce_only
+                 and params.get('type') == 'LIMIT' and params.get('timeInForce') == 'FOK'))
+            if (params.get('symbol') != symbol or params.get('side') != side or not saved_kind_valid
+                    or read_number(params.get('quantity'), positive=True) != quantity
+                    or params.get('clientOrderId') != client_id
+                    or (params.get('positionSide') == 'BOTH'
+                        and str(params.get('reduceOnly')).lower() != str(reduce_only).lower())
+                    or (params.get('positionSide') != 'BOTH' and params.get('positionSide') != expected_position)):
+                raise ValueError('Order parameters changed for an existing signal')
+            if rejected and not self.needs_reconciliation(signal_id):
+                raise ReconciliationRequired(f'Submission {client_id} rejected: BingX API code {rejected[0]}: '
+                                             f'{rejected[1]}; no automatic resubmission')
+            # Recovery is a read of the original request, independent of today's
+            # account mode, current source orders, or a fresh entry deadline.
+            return self._read_submitted_order(symbol, client_id)
         if not self.has_submission(signal_id):
             require_entry_deadline(deadline_ms)
         parameters = {
@@ -204,7 +337,7 @@ class BingXExecution:
             ).fetchone()
         if saved_payload != payload:
             raise ValueError("Order parameters changed for an existing signal")
-        if rejection:
+        if rejection and not self.needs_reconciliation(signal_id):
             raise ReconciliationRequired(
                 f"Submission {client_id} rejected: BingX API code {rejection[0]}: {rejection[1]}; "
                 "no automatic resubmission"
@@ -228,6 +361,9 @@ class BingXExecution:
                     journal.execute("INSERT OR REPLACE INTO bingx_submission_errors VALUES (?,?,?)",
                                     (client_id, error.code, error.message))
                 raise
+        return self._read_submitted_order(symbol, client_id)
+
+    def _read_submitted_order(self, symbol, client_id):
         try:
             return self.order(symbol, client_id)
         except BingXAPIError as error:
@@ -307,6 +443,9 @@ class HyperliquidBingXCopy:
                 '(id TEXT PRIMARY KEY, source_ms INTEGER NOT NULL, decided_ms INTEGER NOT NULL, '
                 'reason TEXT NOT NULL, observation TEXT NOT NULL)'
             )
+            db.execute('CREATE TABLE IF NOT EXISTS copy_close_attempts '
+                       '(root_id TEXT,sequence INTEGER,signal_id TEXT UNIQUE,before_qty TEXT,qty TEXT,response TEXT,'
+                       'PRIMARY KEY(root_id,sequence))')
         self.cutover_ms = db.execute("SELECT ms FROM copy_cutover WHERE id=1").fetchone()[0]
 
     def arm_add_once(self, now_ms):
@@ -353,6 +492,77 @@ class HyperliquidBingXCopy:
             return True
         return False
 
+    def continue_close(self, observation, plan, symbol):
+        """Close only the remaining planned risk; never replay a partial attempt."""
+        root, epoch = observation['orderId'], observation['positionId']
+        ratio, original_before, original_quantity = map(Decimal, plan)
+        target = original_before - original_quantity
+        if target < 0:
+            raise ReconciliationRequired('Close plan exceeds its original position')
+        row = self.db.execute('SELECT quantity FROM copied_positions WHERE epoch=?', (epoch,)).fetchone()
+        current = Decimal(row[0]) if row else Decimal(0)
+        attempt = self.db.execute('SELECT sequence,signal_id,before_qty,qty,response FROM copy_close_attempts '
+                                  'WHERE root_id=? ORDER BY sequence DESC LIMIT 1', (root,)).fetchone()
+        direction = 'LONG' if observation['side'] == 'SELL' else 'SHORT'
+        if attempt and attempt[4] is not None:
+            if current <= target:
+                self.execution.verify_position(symbol, direction, current, Decimal(0))
+                with self.db:
+                    self.db.execute('INSERT INTO copied_signals VALUES (?)', (root,))
+                return current
+            previous = json.loads(attempt[4])
+            if Decimal(previous.get('filled', '0')) <= 0 and current >= Decimal(attempt[2]):
+                raise ReconciliationRequired('Terminal close made no progress; inspect exchange before retrying')
+            sequence = attempt[0] + 1
+            signal, before, quantity = f'{root}:close-remainder:{sequence}', current, current - target
+            self.execution.verify_position(symbol, direction, current, quantity)
+            with self.db:
+                self.db.execute('INSERT INTO copy_close_attempts VALUES (?,?,?,?,?,NULL)',
+                                (root, sequence, signal, str(before), str(quantity)))
+            attempt = (sequence, signal, str(before), str(quantity), None)
+        if attempt is None:
+            if not self.execution.has_submission(root):
+                if current <= target:
+                    raise ReconciliationRequired('Unsent close lacks a verified completed-exit proof')
+                original_before, original_quantity = current, current - target
+            with self.db:
+                self.db.execute('INSERT INTO copy_close_attempts VALUES (?,?,?,?,?,NULL)',
+                                (root, 0, root, str(original_before), str(original_quantity)))
+            attempt = (0, root, str(original_before), str(original_quantity), None)
+        sequence, signal, before, quantity, _ = attempt
+        before, quantity = Decimal(before), Decimal(quantity)
+        if not self.execution.has_submission(signal):
+            if current < before:
+                with self.db:
+                    self.db.execute('UPDATE copy_close_attempts SET response=? WHERE root_id=? AND sequence=?',
+                                    (json.dumps({'kind': 'unsent_superseded', 'filled': '0'}), root, sequence))
+                raise ReconciliationRequired('Protection reduced an unsent close; recalculate remainder next cycle')
+            self.execution.verify_position(symbol, direction, current, quantity)
+        receipt = self.execution.reduction_rejection_receipt(signal, symbol, observation['side'], quantity)
+        if receipt is not None:
+            filled = Decimal(0)
+        else:
+            result = self.execution.submit(signal, symbol, observation['side'], quantity, reduce_only=True)
+            order = result.get('order', result)
+            filled = self.execution.confirmed_reduction_quantity(signal, symbol, observation['side'], quantity, order)
+            receipt = {'kind': 'exchange_execution', 'order': order}
+        remaining = current - filled
+        if filled < 0 or filled > quantity or remaining < 0:
+            raise ReconciliationRequired('Close execution conflicts with the managed position')
+        receipt['filled'] = str(filled)
+        with self.db:
+            self.db.execute('UPDATE copy_close_attempts SET response=? WHERE root_id=? AND sequence=?',
+                            (json.dumps(receipt, sort_keys=True), root, sequence))
+            if remaining:
+                self.db.execute('UPDATE copied_positions SET quantity=? WHERE epoch=?', (str(remaining), epoch))
+            else:
+                self.db.execute('DELETE FROM copied_positions WHERE epoch=?', (epoch,))
+            if remaining <= target:
+                self.db.execute('INSERT INTO copied_signals VALUES (?)', (root,))
+        if remaining > target:
+            raise ReconciliationRequired('Partial close committed; reconcile protection and close remaining risk next cycle')
+        return remaining
+
     def apply(self, observation, source_before, copy_ratio, market):
         """Return the resulting quantity once a fill is confirmed, or None for a skipped signal."""
         signal_id = observation["orderId"]
@@ -378,6 +588,13 @@ class HyperliquidBingXCopy:
             return None
         if plan:
             ratio, actual, quantity = map(Decimal, plan)
+            if (action == 'CLOSE' and hasattr(self.execution, 'close_plan_satisfied_by_protection')
+                    and self.execution.close_plan_satisfied_by_protection(signal_id, epoch, symbol)):
+                with self.db:
+                    self.db.execute('INSERT INTO copied_signals VALUES (?)', (signal_id,))
+                print(json.dumps({'copy_status': 'close_satisfied_by_owned_protection',
+                                  'signal_id': signal_id, 'symbol': symbol}), flush=True)
+                return Decimal(0)
         else:
             if action == "CLOSE":
                 if not row:
@@ -431,6 +648,9 @@ class HyperliquidBingXCopy:
                     (signal_id, str(ratio), str(actual), str(quantity)),
                 )
         options = {'reduce_only': action == 'CLOSE'}
+        if action == 'CLOSE' and hasattr(self.execution, 'confirmed_reduction_quantity'):
+            plan = self.db.execute('SELECT ratio,before_qty,qty FROM copy_plans WHERE id=?', (signal_id,)).fetchone()
+            return self.continue_close(observation, plan, symbol)
         if action == 'OPEN':
             options['deadline_ms'] = int(observation['updatedAt']) + MAX_ENTRY_AGE_MS
         try:
@@ -438,13 +658,21 @@ class HyperliquidBingXCopy:
         except EntryExpired:
             self.record_expired_entry(observation, 'expired_before_dispatch')
             return None
-        except EntryUnfilled:
-            self.record_expired_entry(observation, 'entry_price_limit_not_filled')
+        except EntryUnfilled as error:
+            self.record_expired_entry(observation, error.reason)
             return None
         order = result.get("order", result)
+        partial_entry = False
         if order["status"] != "FILLED" or Decimal(str(order["executedQty"])) != quantity:
-            raise RuntimeError("BingX order requires reconciliation before processing more signals")
+            if (action == 'OPEN' and order.get('status') in ('CANCELLED', 'CANCELED', 'EXPIRED', 'FAILED')
+                    and hasattr(self.execution, 'confirmed_partial_quantity')):
+                quantity = self.execution.confirmed_partial_quantity(signal_id, order, quantity)
+                partial_entry = True
+            else:
+                raise RuntimeError("BingX order requires reconciliation before processing more signals")
         remaining = actual - quantity if action == "CLOSE" else actual + quantity
+        if partial_entry:
+            ratio = remaining / (source_before + source_quantity)
         with self.db:
             if remaining:
                 self.db.execute(
@@ -454,5 +682,7 @@ class HyperliquidBingXCopy:
             else:
                 self.db.execute("DELETE FROM copied_positions WHERE epoch=?", (epoch,))
             self.db.execute("INSERT INTO copied_signals VALUES (?)", (signal_id,))
+            if partial_entry:
+                self.execution.commit_partial_ratio(self.db, epoch, ratio)
         return remaining
 

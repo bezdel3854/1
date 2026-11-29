@@ -6,7 +6,7 @@ import types
 import importlib
 import unittest
 from decimal import Decimal
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 from research.trader_review.bingx_execution import (
@@ -15,6 +15,66 @@ from research.trader_review.bingx_execution import (
 
 
 class SubmissionRecoveryTests(unittest.TestCase):
+    def test_saved_submission_recovery_does_not_depend_on_fresh_mode_or_entry_settings(self):
+        with patch.object(self.execution, '_request', side_effect=[{}, TimeoutError('read lost')]):
+            with self.assertRaises(TimeoutError):
+                self.execution.submit('mode-outage', 'BTC-USDT', 'BUY', Decimal('.001'))
+        with patch.object(self.execution, 'hedge_mode', side_effect=RuntimeError('mode endpoint unavailable')) as mode, \
+                patch.object(self.execution, 'opening_parameters', side_effect=AssertionError('immutable preparation')) as prepare, \
+                patch.object(self.execution, '_request', return_value={'status': 'FILLED', 'executedQty': '.001'}) as api:
+            self.execution.submit('mode-outage', 'BTC-USDT', 'BUY', Decimal('.001'))
+        mode.assert_not_called()
+        prepare.assert_not_called()
+        self.assertEqual(api.call_count, 1)
+        self.assertEqual(api.call_args.args, ('GET', 'trade/order'))
+
+    def test_malformed_order_read_keeps_submission_and_recovers_without_second_post(self):
+        replies = [io.BytesIO(json.dumps({'code': 0, 'data': {}}).encode()),
+                   io.BytesIO(json.dumps({'code': 0, 'data': None}).encode())]
+        with patch('research.trader_review.bingx_execution.urlopen', side_effect=replies):
+            with self.assertRaises(ValueError):
+                self.execution.submit('malformed-read', 'BTC-USDT', 'BUY', Decimal('.001'))
+        self.assertTrue(self.execution.has_submission('malformed-read'))
+        with patch.object(self.execution, '_request', return_value={'status': 'FILLED', 'executedQty': '.001'}) as api:
+            self.execution.submit('malformed-read', 'BTC-USDT', 'BUY', Decimal('.001'))
+        self.assertEqual(api.call_count, 1)
+        self.assertEqual(api.call_args.args, ('GET', 'trade/order'))
+
+    def test_success_envelope_does_not_certify_malformed_read_payloads(self):
+        cases = [('user/positions', None), ('user/positions', [{}]),
+                 ('user/positions', [{'positionAmt': 'NaN'}]),
+                 ('quote/contracts', None), ('quote/contracts', [{}]),
+                 ('quote/price', {}), ('quote/price', {'price': 'NaN'}),
+                 ('quote/premiumIndex', []), ('trade/order', {'order': None}),
+                 ('trade/order', {'order': {}}), ('trade/leverage', None),
+                 ('uid', None), ('trade/openOrders', {'orders': [None]})]
+        for path, data in cases:
+            with self.subTest(path=path, data=data):
+                reply = io.BytesIO(json.dumps({'code': 0, 'data': data}).encode())
+                with patch('research.trader_review.bingx_execution.urlopen', return_value=reply):
+                    with self.assertRaises(ValueError):
+                        self.execution._request('GET', path)
+
+    def test_integer_position_mode_is_not_misread_as_one_way(self):
+        self.mode_patch.stop()
+        for value in (0, 1, None, [], {}):
+            with self.subTest(value=value), patch.object(self.execution, '_request',
+                    return_value={'dualSidePosition': value}):
+                with self.assertRaises(ValueError):
+                    self.execution.hedge_mode()
+        self.mode_patch.start()
+
+    def test_invalid_or_ambiguous_balance_is_recoverable_and_never_used_for_sizing(self):
+        for rows in [None, {}, [], [None], [{'asset': 'BTC', 'equity': '100'}],
+                     [{'asset': 'USDT'}], [{'asset': 'USDT', 'equity': 'NaN'}],
+                     [{'asset': 'USDT', 'equity': '-1'}], [{'asset': 'USDT', 'equity': True}],
+                     [{'asset': 'USDT', 'equity': '100'}, {'asset': 'USDT', 'equity': '200'}]]:
+            with self.subTest(rows=rows), patch.object(self.execution, '_request', return_value=rows):
+                with self.assertRaises(ValueError):
+                    self.execution.equity()
+        with patch.object(self.execution, '_request', return_value=[{'asset': 'USDT', 'equity': '99.9061'}]):
+            self.assertEqual(self.execution.equity(), Decimal('99.9061'))
+
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory()
         self.path = self.folder.name + '/journal.sqlite'
@@ -59,6 +119,22 @@ class SubmissionRecoveryTests(unittest.TestCase):
         self.assertNotIn('private-key', str(caught.exception))
         self.assertNotIn('private-secret', str(caught.exception))
 
+    def test_malformed_write_reply_preserves_claim_for_read_only_recovery(self):
+        for index, body in enumerate(([], None, {}, {'code': 0},
+                                      {'code': False, 'data': {}}, {'code': '0', 'data': {}})):
+            with self.subTest(body=body):
+                signal = f'malformed-{index}'
+                reply = io.BytesIO(json.dumps(body).encode())
+                with patch('research.trader_review.bingx_execution.urlopen', return_value=reply):
+                    with self.assertRaisesRegex(ValueError, 'Malformed BingX'):
+                        self.execution.submit(signal, 'HYPE-USDT', 'BUY', Decimal('1'))
+                self.assertTrue(self.execution.needs_reconciliation(signal))
+                filled = {'status': 'FILLED', 'executedQty': '1'}
+                with patch.object(self.execution, '_request', return_value=filled) as request:
+                    self.assertEqual(self.execution.submit(signal, 'HYPE-USDT', 'BUY', Decimal('1')), filled)
+                    self.assertEqual(request.call_args.args, ('GET', 'trade/order'))
+                    self.assertEqual(request.call_count, 1)
+
     def test_rejected_post_is_not_searched_or_resubmitted_after_restart(self):
         with patch.object(self.execution, '_request', side_effect=BingXAPIError(109400, 'bad quantity')) as request:
             with self.assertRaises(BingXAPIError):
@@ -80,6 +156,20 @@ class SubmissionRecoveryTests(unittest.TestCase):
                 self.execution.submit('signal', 'HYPE-USDT', 'BUY', Decimal('1'))
             self.assertEqual(request.call_args.args, ('GET', 'trade/order'))
             self.assertEqual(request.call_count, 1)
+
+    def test_ambiguous_api_errors_reconcile_by_get_without_second_post(self):
+        for code in (101400, 109201, 101481, 109500):
+            with self.subTest(code=code):
+                signal = str(code)
+                with patch.object(self.execution, '_request', side_effect=BingXAPIError(code, 'ambiguous')):
+                    with self.assertRaises(BingXAPIError):
+                        self.execution.submit(signal, 'HYPE-USDT', 'BUY', Decimal('1'))
+                self.assertTrue(self.execution.needs_reconciliation(signal))
+                filled = {'status': 'FILLED', 'executedQty': '1'}
+                with patch.object(self.execution, '_request', return_value=filled) as request:
+                    self.assertEqual(self.execution.submit(signal, 'HYPE-USDT', 'BUY', Decimal('1')), filled)
+                    self.assertEqual(request.call_count, 1)
+                    self.assertEqual(request.call_args.args, ('GET', 'trade/order'))
 
     def test_successful_submission_and_reconciliation_keep_same_client_id(self):
         filled = {'status': 'FILLED', 'executedQty': '1'}
@@ -106,29 +196,60 @@ class SubmissionRecoveryTests(unittest.TestCase):
         feed.Observer = unittest.mock.Mock()
         hyper = types.ModuleType('research.trader_review.hyperliquid_feed')
         hyper.FillObserver = unittest.mock.Mock()
-        with patch.dict(sys.modules, {
-            'research.trader_review.finmonster_feed': feed,
-            'research.trader_review.hyperliquid_feed': hyper,
-        }):
-            worker = importlib.import_module('research.trader_review.bingx_copy_worker')
+        worker = importlib.import_module('research.trader_review.bingx_copy_worker')
         class EndTest(Exception):
             pass
         argv = ['worker', '--db', self.folder.name + '/hyperliquid-bingx-live.sqlite',
-                '--address', 'public-address', '--enable-orders']
+                '--address', '0x' + '1' * 40, '--enable-orders']
         with patch.object(sys, 'argv', argv), patch.dict('os.environ', {
                 'BINGX_API_KEY': 'test', 'BINGX_API_SECRET': 'test', 'BINGX_ACCOUNT_UID': '123'}), \
                 patch.object(worker, 'Observer', feed.Observer), \
                 patch.object(worker, 'FillObserver', hyper.FillObserver), \
                 patch.object(worker, 'BingXExecution'), patch.object(worker, 'HyperliquidBingXCopy'), \
                 patch('research.trader_review.late_entry_probe.start_probe'), \
-                patch.object(worker, 'cycle', side_effect=ReconciliationRequired('blocked')) as cycle, \
-                patch.object(worker.time, 'sleep', side_effect=[None, EndTest]), \
+                patch('research.trader_review.copy_health.start_health'), \
+                patch('research.trader_review.bingx_account_stream.AccountOrderStream'), \
+                patch.object(worker, 'cycle', side_effect=[
+                    TimeoutError('private-key'), ValueError('invalid response'),
+                    RuntimeError('unconfirmed execution'), ReconciliationRequired('blocked')]) as cycle, \
+                patch.object(worker.time, 'sleep', side_effect=[None, None, None, EndTest]), \
                 patch('builtins.print') as output:
             with self.assertRaises(EndTest):
                 worker.main()
-            self.assertEqual(cycle.call_count, 2)
-            self.assertEqual(output.call_count, 2)
+            self.assertEqual(cycle.call_count, 4)
+            self.assertEqual(output.call_count, 4)
+            self.assertNotIn('private-key', str(output.call_args_list))
             self.assertEqual(json.loads(output.call_args.args[0])['copy_status'], 'blocked')
+
+    def test_failed_source_cannot_starve_peer_reduction_or_advance_its_own_cursor(self):
+        worker = importlib.import_module('research.trader_review.bingx_copy_worker')
+        sources = []
+        rows = {}
+        for index in range(2):
+            db = Mock()
+            db.execute.return_value.fetchone.return_value = None
+            source = types.SimpleNamespace(address=str(index))
+            copier = types.SimpleNamespace(db=db)
+            execution = types.SimpleNamespace(copy_executed_entries_only=False, open_blocker=None)
+            sources.append((source, copier, execution))
+            times = (1, 2) if index == 0 else (3, 4)
+            rows[id(db)] = [(n, json.dumps({'updatedAt': t}), None) for n, t in enumerate(times, 1)]
+        processed = []
+        def dispatch(source, copier, execution, **kwargs):
+            row_id = kwargs['prepared_rows'][0][0]
+            if source.address == '0':
+                raise ReconciliationRequired('uncertain-order')
+            processed.append(row_id)
+            self.assertEqual(execution.open_blocker, 'another_copy_operation_requires_reconciliation')
+        with patch.object(worker, 'synchronize'), \
+                patch.object(worker, 'pending_rows', side_effect=lambda db: rows[id(db)]), \
+                patch.object(worker, 'cycle', side_effect=dispatch) as cycle, \
+                patch('builtins.print'):
+            worker.cycle_sources(sources, min_equity=Decimal('80'), allowed_symbols=None)
+        self.assertEqual(processed, [1, 2])
+        self.assertEqual(cycle.call_count, 3)  # Failed source's second event never runs.
+        self.assertTrue(all(call.args[0].startswith('SELECT')
+                            for call in sources[0][1].db.execute.call_args_list))
 
 
 if __name__ == '__main__':

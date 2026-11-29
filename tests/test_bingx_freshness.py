@@ -7,7 +7,7 @@ import importlib
 import sys
 import types
 from decimal import Decimal as D
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 from research.trader_review.bingx_execution import (
@@ -35,6 +35,44 @@ class FakeExecution:
 
 
 class FreshnessTests(unittest.TestCase):
+    def test_journaled_close_is_not_starved_by_poll_or_protection_read_failure(self):
+        from research.trader_review import bingx_copy_worker as worker
+        for multi in (False, True):
+            for stage in ('poll', 'protection'):
+                with self.subTest(multi=multi, stage=stage):
+                    db = sqlite3.connect(':memory:')
+                    db.execute('CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT)')
+                    execution = FakeExecution()
+                    execution.copy_executed_entries_only = False
+                    execution.open_blocker = None
+                    execution.equity = Mock(side_effect=AssertionError('Closing must not depend on balance'))
+                    execution._request = lambda method, path, **kwargs: (
+                        {'price': '100'} if path == 'quote/price' else
+                        [{'symbol': 'HYPE-USDT', 'quantityPrecision': 3,
+                          'tradeMinQuantity': '.001', 'tradeMinUSDT': '5'}])
+                    execution.synchronize_exits = Mock(side_effect=ValueError('private-response')) if stage == 'protection' else Mock()
+                    source = types.SimpleNamespace(address='source', poll=Mock(
+                        side_effect=OSError('private-response') if stage == 'poll' else None))
+                    copier = HyperliquidBingXCopy(db, execution, 1)
+                    db.executescript('CREATE TABLE copy_entry_children(adopted INTEGER);'
+                                     'CREATE TABLE copy_exit_dispatch(result TEXT);')
+                    db.execute("INSERT INTO copied_positions VALUES ('epoch','.1','5')")
+                    db.commit()
+                    event = self.event('confirmed-close', age=90_000, action='CLOSE', qty=25)
+                    rows = [(1, json.dumps(event), json.dumps({'startPosition': '100'}))]
+                    with patch.object(worker, 'pending_rows', return_value=rows), patch('builtins.print') as output:
+                        if multi:
+                            worker.cycle_sources([(source, copier, execution)], min_equity=D(80), allowed_symbols=None)
+                        else:
+                            worker.cycle(source, copier, execution, min_equity=D(80))
+                    self.assertEqual(db.execute('SELECT quantity FROM copied_positions').fetchone(), ('3.75',))
+                    self.assertEqual(len(execution.orders), 1)
+                    self.assertTrue(execution.orders[0][3])
+                    self.assertIsNotNone(execution.open_blocker)
+                    self.assertNotIn('private-response', str(output.call_args_list))
+                    execution.equity.assert_not_called()
+                    db.close()
+
     def setUp(self):
         self.now = 10_000_000
         self.clock = patch('research.trader_review.bingx_execution.time.time_ns',
@@ -143,6 +181,58 @@ class FreshnessTests(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT value FROM meta WHERE key='bingx_copy_row'").fetchone()[0], '2')
         self.assertEqual(len(self.execution.orders), 1)
         self.assertTrue(self.execution.orders[0][3])
+
+
+    def test_low_equity_blocks_fresh_add_but_still_processes_close(self):
+        from research.trader_review.bingx_copy_worker import cycle
+        self.db.execute("INSERT INTO copied_positions VALUES ('epoch','.1','5')")
+        self.execution.equity = lambda: D('79')
+        self.execution._request = lambda method, path, **params: (
+            {'price': '100'} if path == 'quote/price' else
+            [{'symbol': 'HYPE-USDT', 'quantityPrecision': 3,
+              'tradeMinQuantity': '.001', 'tradeMinUSDT': '5'}])
+        add = self.event('add', qty=25)
+        close = self.event('close', action='CLOSE', qty=25)
+        rows = [(1, json.dumps(add), json.dumps({'startPosition': '100'})),
+                (2, json.dumps(close), json.dumps({'startPosition': '100'}))]
+        cycle(types.SimpleNamespace(), self.copier, self.execution, min_equity=D('80'),
+              prepared_rows=rows)
+        self.assertEqual(self.position(), ('3.75',))
+        self.assertEqual(len(self.execution.orders), 1)
+        self.assertTrue(self.execution.orders[0][3])
+        self.assertEqual(self.db.execute('SELECT reason FROM copy_skips').fetchone()[0],
+                         'account_equity_below_entry_threshold')
+
+    def test_equity_drop_between_reads_is_recorded_without_order(self):
+        from research.trader_review.bingx_copy_worker import cycle
+        balances = iter([D('100'), D('79')])
+        self.execution.equity = lambda: next(balances)
+        self.execution._request = lambda method, path, **params: (
+            {'price': '100'} if path == 'quote/price' else
+            [{'symbol': 'HYPE-USDT', 'quantityPrecision': 3,
+              'tradeMinQuantity': '.001', 'tradeMinUSDT': '5'}])
+        source = types.SimpleNamespace(address='public', client=types.SimpleNamespace(
+            get=lambda *args, **kwargs: {'marginSummary': {'accountValue': '1000'}}))
+        event = self.event('balance-race', qty=25)
+        cycle(source, self.copier, self.execution, min_equity=D('80'),
+              prepared_rows=[(1, json.dumps(event), json.dumps({'startPosition': '0'}))])
+        self.assertEqual(self.execution.orders, [])
+        self.assertEqual(self.db.execute('SELECT reason FROM copy_skips WHERE id=?',
+                                        ('balance-race',)).fetchone(),
+                         ('account_equity_below_entry_threshold',))
+
+    def test_committed_signals_advance_cursor_after_crash_without_exchange_reads(self):
+        from research.trader_review.bingx_copy_worker import cycle
+        rows = []
+        for row_id, action in enumerate(('OPEN', 'CLOSE'), 1):
+            event = self.event(f'committed-{action}', action=action, age=90_000)
+            self.db.execute('INSERT INTO copied_signals VALUES (?)', (event['orderId'],))
+            rows.append((row_id, json.dumps(event), None))
+        with patch.object(self.execution, 'needs_reconciliation', side_effect=AssertionError('No API lookup')):
+            cycle(types.SimpleNamespace(), self.copier, self.execution, prepared_rows=rows)
+        self.assertEqual(self.db.execute("SELECT value FROM meta WHERE key='bingx_copy_row'").fetchone(), ('2',))
+        self.assertEqual(self.db.execute('SELECT count(*) FROM copy_skips').fetchone(), (0,))
+        self.assertEqual(self.execution.orders, [])
 
 
 class DispatchDeadlineTests(unittest.TestCase):
