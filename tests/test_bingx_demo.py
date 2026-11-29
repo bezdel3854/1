@@ -6,12 +6,13 @@ import tempfile
 import unittest
 import time
 import types
+from pathlib import Path
 from dataclasses import asdict
 from decimal import Decimal as D
 from unittest.mock import patch, Mock
 from urllib.parse import urlsplit
 
-from research.trader_review.bingx_demo_worker import BingXDemoExecution, confirm_demo_funding
+from research.trader_review.bingx_demo_worker import BingXDemoExecution, confirm_demo_funding, demo_journal_paths
 from research.trader_review.full_copy_contract import compile_contract, CopyBlocked
 from tests.test_full_copy_contract import fixture
 from tests.test_bingx_freshness import FakeExecution
@@ -20,6 +21,30 @@ from research.trader_review.bingx_copy_worker import batch_executed_entries
 
 
 class DemoTests(unittest.TestCase):
+    def test_additional_demo_source_keeps_primary_journal_and_has_distinct_peer_path(self):
+        primary = Path('/data/bingx-vst-97e/hyperliquid-bingx-demo.sqlite')
+        paths = demo_journal_paths(primary, ['0x'+'1'*40, '0x'+'2'*40])
+        self.assertEqual(paths[0], primary)
+        self.assertNotEqual(paths[1], primary)
+        self.assertEqual(paths[1].parent, primary.parent)
+        self.assertIn('2'*40, paths[1].name)
+
+    def test_shared_demo_allocation_counts_other_symbols_before_new_entry(self):
+        x = self.make(trading_enabled=True)
+        x.has_submission = Mock(return_value=False)
+        x.equity = Mock(return_value=D('489.8475'))
+        def request(method, path, **kwargs):
+            if path == 'user/positions':
+                return [dict(symbol='XPL-USDT', positionAmt='100', markPrice='5', leverage='2')]
+            raise AssertionError((method,path,kwargs))
+        x._request = request
+        x._rules = Mock(return_value={'price': '100'})
+        x.source_client = types.SimpleNamespace(get=Mock(return_value={
+            'assetPositions': [{'position': {'coin': 'BTC', 'leverage': {'value': 2}}}]}))
+        # Existing peer uses 250 margin. Another 100 cannot use its own 300.
+        with self.assertRaisesRegex(CopyBlocked, 'aggregate_demo_margin'):
+            x.opening_parameters('peer-entry', 'BTC-USDT', 'BUY', D(2), None)
+
     def funding_fixture(self):
         db = sqlite3.connect(':memory:')
         self.addCleanup(db.close)

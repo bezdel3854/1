@@ -13,7 +13,7 @@ import time
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 
 from .bingx_execution import EntryUnfilled, HyperliquidBingXCopy, ReconciliationRequired, require_entry_deadline, balance_equity
-from .bingx_copy_worker import cycle
+from .bingx_copy_worker import cycle, cycle_sources
 from .finmonster_feed import Observer
 from .full_copy_contract import CopyBlocked, number
 from .hyperliquid_feed import FillObserver, PublicInfo, ADDRESS
@@ -228,73 +228,87 @@ def confirm_demo_funding(source, copier, execution, allocation, *, adopt_funded=
     return True
 
 
+def demo_journal_paths(primary, addresses):
+    return [primary, *(primary.with_name(f'{primary.stem}-{a[2:]}{primary.suffix}')
+                       for a in addresses[1:])]
+
+
 def main():
-    parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--db',required=True,type=Path)
-    parser.add_argument('--address',required=True)
-    parser.add_argument('--allocation',type=Decimal,default=Decimal('300'))
-    parser.add_argument('--uid',required=True)
-    parser.add_argument('--seed-current',action='store_true')
-    parser.add_argument('--once',action='store_true')
-    parser.add_argument('--adopt-funded-account',action='store_true',
-                        help='Use existing ACTUAL VST funds above the allocation after UID and flat-account verification')
-    args=parser.parse_args()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--db', required=True, type=Path)
+    parser.add_argument('--address', required=True)
+    parser.add_argument('--additional-address', action='append', default=[],
+                        help='Follow another trader on the SAME shared VST allocation')
+    parser.add_argument('--allocation', type=Decimal, default=Decimal('300'))
+    parser.add_argument('--uid', required=True)
+    parser.add_argument('--seed-current', action='store_true')
+    parser.add_argument('--once', action='store_true')
+    parser.add_argument('--adopt-funded-account', action='store_true',
+                        help='Adopt existing flat VST funds after UID verification')
+    args = parser.parse_args()
     if args.seed_current:
         parser.error('Existing source positions must not be copied; wait for a new entry')
-    if not ADDRESS.fullmatch(args.address) or not args.uid.isdigit():parser.error('Invalid source/UID')
-    if args.db.name!='hyperliquid-bingx-demo.sqlite':parser.error('Dedicated demo DB name required')
-    args.db.parent.mkdir(parents=True,exist_ok=True)
+    addresses = [a.lower() for a in [args.address, *args.additional_address]]
+    if (any(not ADDRESS.fullmatch(a) for a in addresses)
+            or len(set(addresses)) != len(addresses) or not args.uid.isdigit()):
+        parser.error('Distinct valid source addresses and a numeric UID are required')
+    if args.db.name != 'hyperliquid-bingx-demo.sqlite':
+        parser.error('Dedicated demo DB name required')
+    args.db.parent.mkdir(parents=True, exist_ok=True)
     with args.db.with_suffix('.lock').open('a') as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        observer=Observer(args.db,args.address.lower(),'Hyperliquid BingX VST copy')
-        source=FillObserver(observer.db,args.address)
-        execution=BingXDemoExecution(os.environ['BINGX_API_KEY'],os.environ['BINGX_API_SECRET'],args.db,
-            allocation=args.allocation,trading_enabled=True,source_client=PublicInfo(),
-            source_address=args.address,expected_uid=args.uid)
-        execution.verify_account_identity()
-        equity=execution.equity()
-        if equity < 10:raise RuntimeError('Insufficient ACTUAL VST exchange equity')
-        copier=HyperliquidBingXCopy(observer.db,execution,time.time_ns()//1_000_000)
-        print(json.dumps({'mode':'BINGX_VST','api_origin':execution.api_origin,
-                          'actual_exchange_equity':str(equity),'allocation_from_vst':str(args.allocation),
-                          'entry_policy':'confirmed_fills_only',
-                          'entry_order':'LIMIT_FOK', 'max_adverse_entry_pct':'0.2',
-                          'pending_limit_remainder':'wait_for_source_fill',
-                          'source':args.address}),flush=True)
-        funding = observer.db.execute("SELECT value FROM meta WHERE key='demo_funding_verified'").fetchone()
-        if not funding:
-            while True:
-                if confirm_demo_funding(source, copier, execution, args.allocation,
-                                        adopt_funded=args.adopt_funded_account):
-                    break
-                actual = execution.equity()
-                print(json.dumps({'mode':'BINGX_VST','status':'paused_until_actual_300_vst_funding',
-                                  'actual_exchange_equity':str(actual),'required_equity':str(args.allocation)}),flush=True)
-                if args.once:return
-                time.sleep(15)
-        if args.seed_current:
-            try:
-                seed_snapshot(source,copier,execution)
-            except Exception as error:
-                print(json.dumps({'mode':'BINGX_VST','status':'seed_blocked',
-                                  'error':str(error)}),flush=True)
-                # Keep diagnostics accessible, while sending no further orders.
-                if args.once:raise
-                while True:time.sleep(30)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        paths = demo_journal_paths(args.db, addresses)
+        workers = []
+        for address, path in zip(addresses, paths):
+            observer = Observer(path, address, 'Hyperliquid BingX VST copy')
+            source = FillObserver(observer.db, address)
+            runner = BingXDemoExecution(os.environ['BINGX_API_KEY'], os.environ['BINGX_API_SECRET'], path,
+                allocation=args.allocation, trading_enabled=True, source_client=PublicInfo(),
+                source_address=address, expected_uid=args.uid)
+            runner.peer_journals = tuple(other for other in paths if other != path)
+            runner.verify_account_identity()
+            if runner.equity() < 10:
+                raise RuntimeError('Insufficient ACTUAL VST exchange equity')
+            copier = HyperliquidBingXCopy(observer.db, runner, time.time_ns() // 1_000_000)
+            workers.append((source, copier, runner))
+            print(json.dumps({'mode': 'BINGX_VST', 'api_origin': runner.api_origin,
+                'source': address, 'journal': str(path), 'shared_allocation_from_vst': str(args.allocation),
+                'entry_policy': 'confirmed_fills_only', 'entry_order': 'LIMIT_FOK',
+                'max_adverse_entry_pct': '0.2'}), flush=True)
+            funding = observer.db.execute("SELECT value FROM meta WHERE key='demo_funding_verified'").fetchone()
+            if not funding:
+                while not confirm_demo_funding(source, copier, runner, args.allocation,
+                                               adopt_funded=args.adopt_funded_account):
+                    print(json.dumps({'mode': 'BINGX_VST', 'status': 'paused_until_actual_vst_funding',
+                        'source': address, 'actual_exchange_equity': str(runner.equity()),
+                        'required_equity': str(args.allocation)}), flush=True)
+                    if args.once:
+                        return
+                    time.sleep(15)
+        execution = workers[0][2]
         from .copy_health import start_health
-        start_health(execution, [args.db])
+        start_health(execution, paths)
         while True:
             try:
-                cycle(source,copier,execution,min_equity=Decimal('10'),copy_allocation=args.allocation)
-                print(json.dumps({'mode':'BINGX_VST','poll_ms':time.time_ns()//1_000_000,
-                    'actual_exchange_equity':str(execution.equity()),
-                    'allocation_from_vst':str(args.allocation),
-                    'managed_positions':observer.db.execute('SELECT count(*) FROM copied_positions').fetchone()[0]}),flush=True)
+                if len(workers) == 1:
+                    cycle(*workers[0], min_equity=Decimal('10'), copy_allocation=args.allocation)
+                else:
+                    # Each adapter checks ALL account positions before any new
+                    # margin is added. The allocation is shared, never multiplied.
+                    cycle_sources(workers, min_equity=Decimal('10'), allowed_symbols=None)
+                print(json.dumps({'mode': 'BINGX_VST', 'poll_ms': time.time_ns() // 1_000_000,
+                    'actual_exchange_equity': str(execution.equity()),
+                    'shared_allocation_from_vst': str(args.allocation), 'sources': addresses,
+                    'managed_positions': sum(c.db.execute('SELECT count(*) FROM copied_positions').fetchone()[0]
+                                             for _, c, _ in workers)}), flush=True)
             except Exception as error:
-                print(json.dumps({'mode':'BINGX_VST','status':'blocked','error':str(error)}),flush=True)
-                if args.once:raise
-            if args.once:return
+                print(json.dumps({'mode': 'BINGX_VST', 'status': 'blocked', 'error': str(error)}), flush=True)
+                if args.once:
+                    raise
+            if args.once:
+                return
             time.sleep(5)
 
 
-if __name__=='__main__':main()
+if __name__ == '__main__':
+    main()
