@@ -91,7 +91,7 @@ class TerminalEntryTests(unittest.TestCase):
         if path == 'trade/openOrders':
             return {'orders': [o for o in self.orders.values() if o['status'] == 'NEW']}
         if path == 'trade/order' and method == 'POST':
-            if kw['type'] == 'MARKET':
+            if kw['type'] == 'MARKET' or (kw['type'] == 'LIMIT' and kw.get('timeInForce') == 'FOK'):
                 reduction = kw.get('reduceOnly') == 'true'
                 close_status, close_qty = self.close_results.pop(0) if reduction and self.close_results else ('FILLED', kw['quantity'])
                 qty = D(close_qty) if reduction else self.execution
@@ -100,6 +100,8 @@ class TerminalEntryTests(unittest.TestCase):
                              side=kw['side'], type=kw['type'], positionSide=kw['positionSide'],
                              clientOrderId=kw['clientOrderId'], origQty=kw['quantity'],
                              executedQty=str(qty), status=close_status if reduction else self.status)
+                if kw['type'] == 'LIMIT':
+                    order['avgPrice'] = self.rules['price']
                 if reduction:
                     order.update(self.close_tamper)
                 self.parents[kw['clientOrderId']] = order

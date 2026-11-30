@@ -5,7 +5,7 @@ order flag is still required. Unsupported source semantics block new exposure.
 """
 from dataclasses import asdict
 from concurrent.futures import ThreadPoolExecutor
-from decimal import Decimal
+from decimal import Decimal, ROUND_FLOOR, ROUND_CEILING
 import hashlib
 import json
 import sqlite3
@@ -59,8 +59,13 @@ class StrictBingXExecution(BingXExecution):
     copy_executed_entries_only = True
     peer_journals = ()
     supports_isolated_collateral = False
+    adverse_entry_limit = None
     def __init__(self, *args, source_client, source_address, expected_uid=None,
-                 live_allocation=None, use_account_equity=False, **kwargs):
+                 live_allocation=None, use_account_equity=False, adverse_entry_limit=None, **kwargs):
+        if adverse_entry_limit is not None:
+            self.adverse_entry_limit = number(adverse_entry_limit, positive=True)
+            if self.adverse_entry_limit > Decimal('.002'):
+                raise ValueError('Entry price tolerance cannot exceed 0.2 percent')
         self.live_allocation = None if live_allocation is None else number(live_allocation, positive=True)
         self.use_account_equity = use_account_equity
         if (self.live_allocation is not None or use_account_equity) and kwargs.get('environment', 'live') != 'live':
@@ -192,6 +197,15 @@ class StrictBingXExecution(BingXExecution):
             return {}
 
     def entry_price_parameters(self, side, source_price, rules):
+        if self.adverse_entry_limit is not None:
+            tick = number(rules['price_tick'], positive=True)
+            boundary = source_price * (1 + self.adverse_entry_limit if side == 'BUY'
+                                       else 1 - self.adverse_entry_limit)
+            price = (boundary / tick).to_integral_value(
+                rounding=ROUND_FLOOR if side == 'BUY' else ROUND_CEILING) * tick
+            if price <= 0:
+                raise CopyBlocked('entry_price_limit_below_exchange_tick')
+            return dict(type='LIMIT', timeInForce='FOK', price=format(price, 'f'))
         deviation = number(rules['price'], positive=True) / source_price - 1
         adverse = deviation if side == 'BUY' else -deviation
         if adverse > Decimal('.001'):
@@ -297,6 +311,15 @@ class StrictBingXExecution(BingXExecution):
 
     def check_entry_result(self, signal_id, symbol, order):
         """Certify terminal zero/partial execution without replaying its remainder."""
+        if order.get('status') == 'FILLED':
+            with sqlite3.connect(self.journal_path) as db:
+                saved = db.execute('SELECT parameters FROM bingx_submissions WHERE client_id=?',
+                                   (self.client_id(signal_id),)).fetchone()
+            params = json.loads(saved[0]) if saved else {}
+            if params.get('type') == 'LIMIT' and params.get('timeInForce') == 'FOK':
+                price, limit = number(order.get('avgPrice'), positive=True), number(params['price'], positive=True)
+                if (price > limit if params['side'] == 'BUY' else price < limit):
+                    raise ReconciliationRequired('Entry execution exceeded immutable price limit')
         if order.get('status') not in ('CANCELLED', 'CANCELED', 'EXPIRED', 'FAILED'):
             return
         if 'executedQty' not in order:

@@ -28,6 +28,9 @@ def snapshot(execution, paths, now_ms=None):
                 'pending_signals': db.execute(
                     'SELECT count(*) FROM copy_plans p LEFT JOIN copied_signals s ON s.id=p.id '
                     'LEFT JOIN copy_skips k ON k.id=p.id WHERE s.id IS NULL AND k.id IS NULL').fetchone()[0],
+                'active_exposure_gaps': (db.execute('SELECT count(*) FROM copy_exposure_gaps g '
+                    'JOIN copied_positions p ON p.epoch=g.epoch').fetchone()[0]
+                    if db.execute("SELECT 1 FROM sqlite_master WHERE name='copy_exposure_gaps'").fetchone() else 0),
             })
     # Signed reads only. A failed API call must never emit a successful balance check.
     try:
@@ -49,6 +52,9 @@ def snapshot(execution, paths, now_ms=None):
         # Never expose exchange messages, signed URLs or credentials in diagnostics.
         result['exchange_check_error'] = type(error).__name__
     result['completed_ms'] = time.time_ns() // 1_000_000
+    limit = getattr(execution, 'adverse_entry_limit', None)
+    result['entry_policy'] = ({'type': 'LIMIT_FOK', 'max_adverse_pct': str(limit * 100)}
+                              if limit is not None else {'type': 'legacy_market_precheck'})
     account_stream = execution.__dict__.get('account_stream')
     if account_stream is not None:
         result['account_stream'] = account_stream.health()

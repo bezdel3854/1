@@ -157,6 +157,7 @@ def cycle(source, copier, execution, *, min_equity=Decimal('100'), allowed_symbo
                     db.execute("INSERT OR IGNORE INTO copy_skips VALUES (?,?,?,?,?)",
                                (event['orderId'], event['updatedAt'], time.time_ns() // 1_000_000,
                                 skip_reason, json.dumps(event, sort_keys=True)))
+                    copier.rebase_missed_add(event, skip_reason, before)
                     db.execute("INSERT OR REPLACE INTO meta VALUES ('bingx_copy_row',?)", (str(rowid),))
                 continue
             contracts = execution._request("GET", "quote/contracts", symbol=symbol)
@@ -221,6 +222,7 @@ def cycle(source, copier, execution, *, min_equity=Decimal('100'), allowed_symbo
                     db.execute('INSERT OR IGNORE INTO copy_skips VALUES (?,?,?,?,?)',
                                (event['orderId'], event['updatedAt'], time.time_ns()//1_000_000,
                                 str(error), json.dumps(event, sort_keys=True)))
+                    copier.rebase_missed_add(event, str(error), before)
                 print(json.dumps({'copy_status': 'entry_blocked', 'reason': str(error)}), flush=True)
         with db:
             db.execute("INSERT OR REPLACE INTO meta VALUES ('bingx_copy_row',?)", (str(rowid),))
@@ -321,7 +323,7 @@ def main():
             os.environ['BINGX_API_KEY'], os.environ['BINGX_API_SECRET'], args.db,
             trading_enabled=True, source_client=PublicInfo(), source_address=args.address,
             expected_uid=os.environ['BINGX_ACCOUNT_UID'], live_allocation=args.allocation,
-            use_account_equity=args.use_account_equity)
+            use_account_equity=args.use_account_equity, adverse_entry_limit=Decimal('.002'))
     else:
         execution = BingXExecution(os.environ['BINGX_API_KEY'], os.environ['BINGX_API_SECRET'],
                                    ':memory:', trading_enabled=False)
@@ -343,7 +345,7 @@ def main():
                 os.environ['BINGX_API_KEY'], os.environ['BINGX_API_SECRET'], path, trading_enabled=True,
                 source_client=PublicInfo(), source_address=address,
                 expected_uid=execution.expected_uid, live_allocation=args.allocation,
-                use_account_equity=args.use_account_equity)
+                use_account_equity=args.use_account_equity, adverse_entry_limit=Decimal('.002'))
             observer = Observer(path, address, "Hyperliquid BingX copy")
             source = FillObserver(observer.db, address)
             copier = HyperliquidBingXCopy(observer.db, runner, time.time_ns() // 1_000_000)

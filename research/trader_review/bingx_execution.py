@@ -287,7 +287,10 @@ class BingXExecution:
         if saved:
             params = json.loads(saved[0])
             expected_position = 'LONG' if (side == 'BUY') != reduce_only else 'SHORT'
-            if (params.get('symbol') != symbol or params.get('side') != side or params.get('type') != 'MARKET'
+            saved_kind_valid = (params.get('type') == 'MARKET' or
+                (not reduce_only
+                 and params.get('type') == 'LIMIT' and params.get('timeInForce') == 'FOK'))
+            if (params.get('symbol') != symbol or params.get('side') != side or not saved_kind_valid
                     or read_number(params.get('quantity'), positive=True) != quantity
                     or params.get('clientOrderId') != client_id
                     or (params.get('positionSide') == 'BOTH'
@@ -443,6 +446,8 @@ class HyperliquidBingXCopy:
             db.execute('CREATE TABLE IF NOT EXISTS copy_close_attempts '
                        '(root_id TEXT,sequence INTEGER,signal_id TEXT UNIQUE,before_qty TEXT,qty TEXT,response TEXT,'
                        'PRIMARY KEY(root_id,sequence))')
+            db.execute('CREATE TABLE IF NOT EXISTS copy_exposure_gaps '
+                       '(signal_id TEXT PRIMARY KEY,epoch TEXT,source_after TEXT,actual_qty TEXT,ratio TEXT,reason TEXT)')
         self.cutover_ms = db.execute("SELECT ms FROM copy_cutover WHERE id=1").fetchone()[0]
 
     def arm_add_once(self, now_ms):
@@ -469,10 +474,44 @@ class HyperliquidBingXCopy:
             self.db.execute('INSERT OR IGNORE INTO copy_skips VALUES (?,?,?,?,?)',
                             (signal_id, observation['updatedAt'], time.time_ns() // 1_000_000,
                              reason, json.dumps(observation, sort_keys=True)))
+            self.rebase_missed_add(observation, reason)
             # An unsent, expired seed must not consume the one-time permission.
             self.db.execute("DELETE FROM meta WHERE key='bingx_add_once_signal' AND value=? "
                             'AND NOT EXISTS (SELECT 1 FROM copied_positions)', (signal_id,))
         print(json.dumps({'copy_status': 'skipped', 'signal_id': signal_id, 'reason': reason}), flush=True)
+
+    def rebase_missed_add(self, observation, reason, source_before=None):
+        """Keep future reductions proportional after a definitely unfilled add.
+
+        This never sends a catch-up order or changes an immutable order plan.
+        A durable per-signal row makes a replay/restart a no-op.
+        """
+        if not getattr(self.execution, 'strict_sizing', False):
+            return  # The legacy adapter already closes a fraction of actual size.
+        signal, epoch = observation['orderId'], observation['positionId']
+        if observation['action'] != 'OPEN' or self.db.execute(
+                'SELECT 1 FROM copy_exposure_gaps WHERE signal_id=?', (signal,)).fetchone():
+            return
+        row = self.db.execute('SELECT quantity FROM copied_positions WHERE epoch=?', (epoch,)).fetchone()
+        if not row:
+            return
+        after = observation.get('sourcePositionAfter')
+        if after is None and source_before is not None:
+            after = abs(source_before) + Decimal(str(observation['quantity']))
+        if after is None:
+            raise ReconciliationRequired('Skipped add lacks source position size for subsequent exits')
+        after, actual = Decimal(str(after)), Decimal(row[0])
+        if not after.is_finite() or after <= 0 or actual <= 0:
+            raise ReconciliationRequired('Skipped add has invalid source/target exposure')
+        ratio = actual / after
+        self.db.execute('UPDATE copied_positions SET ratio=? WHERE epoch=?', (str(ratio), epoch))
+        if hasattr(self.execution, 'commit_partial_ratio'):
+            self.execution.commit_partial_ratio(self.db, epoch, ratio)
+        self.db.execute('INSERT INTO copy_exposure_gaps VALUES (?,?,?,?,?,?)',
+                        (signal,epoch,str(after),str(actual),str(ratio),reason))
+        print(json.dumps({'copy_status':'exposure_diverged','signal_id':signal,'epoch':epoch,
+                          'reason':reason,'source_after':str(after),'actual_qty':str(actual),
+                          'effective_ratio':str(ratio)}),flush=True)
 
     def skip_stale_entry(self, observation):
         if observation['action'] != 'OPEN' or observation['updatedAt'] <= self.cutover_ms:
