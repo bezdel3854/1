@@ -33,12 +33,14 @@ class HealthTests(unittest.TestCase):
                 """)
             before = path.read_bytes()
             execution = Mock()
+            execution.adverse_entry_limit = Decimal('.002')
             execution.equity.return_value = Decimal('99.9830')
             execution._request.return_value = [{'positionAmt': '0'}, {'positionAmt': '-.1'}]
             execution._orders.return_value = []
             result = snapshot(execution, [path], now_ms=90000)
             self.assertEqual(result['actual_exchange_equity'], '99.9830')
             self.assertEqual(result['exchange_positions'], 1)
+            self.assertEqual(result['entry_policy'], {'type':'LIMIT_FOK','max_adverse_pct':'0.200'})
             self.assertEqual(result['sources'][0]['poll_age_ms'], 89000)
             self.assertEqual(result['sources'][0]['pending_entries'], 1)
             self.assertEqual(result['sources'][0]['pending_exits'], 1)
