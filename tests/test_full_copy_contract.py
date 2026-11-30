@@ -622,6 +622,32 @@ class StrictExecutionTests(unittest.TestCase):
                 self.assertTrue(self.x._confirm_exit(db, 1, 'epoch', change, '12345', {}))
                 api.assert_called_once_with('GET', 'trade/order', symbol='BTC-USDT', orderId='12345')
 
+    def test_cancelled_unfilled_exit_recovers_only_after_owned_epoch_and_exchange_are_flat(self):
+        params = dict(symbol='BTC-USDT', side='BUY', positionSide='SHORT', type='LIMIT',
+                      quantity='.0049', price='57000', timeInForce='GTC')
+        change = dict(action='create', source_id='source-limit', parameters=params)
+        terminal = dict(symbol='BTC-USDT', side='BUY', positionSide='SHORT', type='LIMIT',
+                        origQty='.0049', price='57000', orderId='12345',
+                        status='CANCELLED', executedQty='0')
+        with sqlite3.connect(self.path) as db:
+            db.execute('CREATE TABLE copied_positions(epoch TEXT,quantity TEXT)')
+            db.execute('INSERT INTO copy_exit_dispatch VALUES (1,?,?,?,?,NULL)',
+                       ('epoch', 'source-limit', 'create', json.dumps(change)))
+            with patch.object(self.x, '_orders', return_value=[]), \
+                    patch.object(self.x, '_request', return_value=terminal) as api, \
+                    patch.object(self.x, '_positions', return_value=[]):
+                # An exchange-flat position alone must not erase the journal.
+                db.execute("INSERT INTO copied_positions VALUES ('epoch','.0049')")
+                with self.assertRaises(ReconciliationRequired):
+                    self.x._confirm_exit(db, 1, 'epoch', change, '12345', {})
+                db.execute('DELETE FROM copied_positions')
+                with self.assertRaises(ReconciliationRequired):
+                    self.x._confirm_exit(db, 1, 'epoch', change, '99999', {})
+                self.assertFalse(self.x._confirm_exit(db, 1, 'epoch', change, '12345', {}))
+                self.assertTrue(all(c.args[0] == 'GET' for c in api.call_args_list))
+                self.assertEqual(db.execute('SELECT count(*) FROM copy_exit_dispatch WHERE result IS NULL').fetchone()[0], 0)
+                self.assertEqual(db.execute('SELECT count(*) FROM copy_exit_orders').fetchone()[0], 0)
+
     def test_reduction_does_not_require_new_source_protection(self):
         self.x._contract=lambda *a:(_ for _ in ()).throw(AssertionError('must not read new-entry protections'))
         self.x.submit('close','BTC-USDT','SELL',D('.850'),reduce_only=True)

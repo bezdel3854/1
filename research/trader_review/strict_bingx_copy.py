@@ -58,6 +58,7 @@ class StrictBingXExecution(BingXExecution):
     required_source_protection = False
     copy_executed_entries_only = True
     peer_journals = ()
+    supports_isolated_collateral = False
     def __init__(self, *args, source_client, source_address, expected_uid=None,
                  live_allocation=None, use_account_equity=False, **kwargs):
         self.live_allocation = None if live_allocation is None else number(live_allocation, positive=True)
@@ -164,7 +165,8 @@ class StrictBingXExecution(BingXExecution):
                                 ratio=ratio, target_quantity=quantity,
                                 require_protection=self.required_source_protection,
                                 copy_executed_entries_only=self.copy_executed_entries_only,
-                                for_exit_sync=for_exit_sync)
+                                for_exit_sync=for_exit_sync,
+                                allow_isolated_collateral=self.supports_isolated_collateral)
 
     def contract_capital(self):
         equity = self.equity()
@@ -664,7 +666,7 @@ class StrictBingXExecution(BingXExecution):
                     raise CopyBlocked('margin_mode_changed_with_live_position_requires_reconciliation')
                 side_key = 'longLeverage' if contract.position_side == 'LONG' else 'shortLeverage'
                 max_key = 'maxLongLeverage' if contract.position_side == 'LONG' else 'maxShortLeverage'
-                if contract.isolated_collateral_adjusted:
+                if contract.isolated_collateral_adjusted and not self.supports_isolated_collateral:
                     self.open_blocker = 'isolated_collateral_requires_separate_verified_transfer'
                     print(json.dumps({'copy_status': 'isolated_collateral_changed',
                                       'symbol': symbol, 'reason': self.open_blocker}), flush=True)
@@ -677,7 +679,7 @@ class StrictBingXExecution(BingXExecution):
                                   side=contract.position_side if hedge else 'BOTH',
                                   leverage=contract.leverage)
                     actual_lev = self._request('GET', 'trade/leverage', symbol=symbol)
-                if not contract.isolated_collateral_adjusted:
+                if not contract.isolated_collateral_adjusted or self.supports_isolated_collateral:
                     verify_target_settings(contract, actual_lev, actual_margin)
                 for change in exit_sync_plan(contract, owned, hedge=hedge):
                     if self._dispatch_exit(db, epoch, change, symbol):
@@ -887,6 +889,21 @@ class StrictBingXExecution(BingXExecution):
             terminal = response.get('order', response)
             executed = number(terminal.get('executedQty'))
             requested = number(params['quantity'], positive=True)
+            # BingX cancels resting hedge exits when the position closes. A
+            # terminal zero fill is conclusive only for an already-flat epoch;
+            # it must not hold every future source behind a stale write fence.
+            terminal_params = {k: v for k, v in params.items()
+                               if k not in ('timeInForce', 'workingType') or k in terminal}
+            if (terminal.get('status') in ('CANCELLED', 'CANCELED', 'EXPIRED', 'FAILED')
+                    and executed == 0 and self._protective_identity(terminal, oid)
+                    and self._matches(terminal, terminal_params)
+                    and db.execute("SELECT 1 FROM sqlite_master WHERE name='copied_positions'").fetchone()
+                    and not db.execute('SELECT 1 FROM copied_positions WHERE epoch=?', (epoch,)).fetchone()
+                    and not self._positions(symbol) and not active):
+                with db:
+                    db.execute('UPDATE copy_exit_dispatch SET result=? WHERE id=?',
+                               (json.dumps({'confirmed_terminal_zero': terminal}), dispatch_id))
+                return False
             if (self._protective_identity(terminal, oid)
                     and self._matches(terminal, params)
                     and ((terminal.get('status') == 'FILLED' and executed == requested)

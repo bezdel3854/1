@@ -248,10 +248,14 @@ def cycle_sources(sources, *, min_equity, allowed_symbols):
             return False
         return bool(db.execute('SELECT 1 FROM copy_close_attempts a LEFT JOIN copied_signals s '
                                'ON s.id=a.root_id WHERE s.id IS NULL LIMIT 1').fetchone())
+    def pending_margin(db):
+        return (db.execute("SELECT 1 FROM sqlite_master WHERE name='copy_margin_dispatch'").fetchone()
+                and db.execute('SELECT 1 FROM copy_margin_dispatch WHERE result IS NULL LIMIT 1').fetchone())
     unresolved = any(
         copier.db.execute('SELECT 1 FROM copy_entry_children WHERE adopted=0 LIMIT 1').fetchone()
         or copier.db.execute('SELECT 1 FROM copy_exit_dispatch WHERE result IS NULL LIMIT 1').fetchone()
         or pending_close(copier.db)
+        or pending_margin(copier.db)
         for _, copier, _ in sources
     )
     if unavailable or unresolved:
@@ -266,7 +270,8 @@ def cycle_sources(sources, *, min_equity, allowed_symbols):
         source, copier, execution = sources[idx]
         try:
             cycle(source, copier, execution, min_equity=min_equity, allowed_symbols=allowed_symbols,
-                  prepared_rows=[row])
+                  prepared_rows=[row], copy_allocation=(getattr(execution, 'allocation', None)
+                                                       if getattr(execution, 'environment', None) == 'demo' else None))
         except (OSError, ValueError, RuntimeError) as error:
             failed_sources.add(idx)
             # One source's uncertain operation must fence new exposure across
