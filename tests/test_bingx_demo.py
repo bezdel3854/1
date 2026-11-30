@@ -21,6 +21,75 @@ from research.trader_review.bingx_copy_worker import batch_executed_entries
 
 
 class DemoTests(unittest.TestCase):
+    def test_verified_added_isolated_collateral_is_preserved_in_demo_contract_only(self):
+        account, orders, rules = fixture()
+        account['assetPositions'][0]['position'].update(entryPx='100', marginUsed='565',
+            unrealizedPnl='15', leverage={'type': 'isolated', 'value': 2, 'rawUsd': '-450'})
+        contract = compile_contract(account, orders, 'BTC', 300, rules,
+            observed_ms=1000, now_ms=1000, allow_isolated_collateral=True)
+        self.assertTrue(contract.isolated_collateral_adjusted)
+        self.assertEqual(D(contract.target_margin), D('165'))
+        with self.assertRaisesRegex(CopyBlocked, 'isolated_collateral'):
+            compile_contract(account, orders, 'BTC', 300, rules, observed_ms=1000, now_ms=1000)
+        account['assetPositions'][0]['position']['leverage']['rawUsd'] = '-400'
+        with self.assertRaisesRegex(CopyBlocked, 'isolated_collateral'):
+            compile_contract(account, orders, 'BTC', 300, rules, observed_ms=1000, now_ms=1000,
+                             allow_isolated_collateral=True)
+
+    def test_isolated_margin_timeout_recovers_by_read_without_duplicate_transfer(self):
+        with tempfile.TemporaryDirectory() as root:
+            x = BingXDemoExecution('key', 'secret', root+'/vst.sqlite', allocation=300,
+                source_client=None, source_address='test', trading_enabled=True)
+            x.verify_account_identity = Mock()
+            x.equity = Mock(return_value=D('489.8475'))
+            position = dict(symbol='BTC-USDT', positionSide='LONG', positionId='12345',
+                            positionAmt='3', initialMargin='150', isolated=True)
+            x._positions = Mock(side_effect=lambda _: [dict(position)])
+            posts = []
+            def request(method, path, **kwargs):
+                if path == 'user/positions':
+                    return [dict(position)]
+                self.assertEqual((method,path), ('POST','trade/positionMargin'))
+                posts.append(kwargs)
+                position['initialMargin'] = '165'
+                raise TimeoutError('response lost after applied transfer')
+            x._request = request
+            contract = dict(symbol='BTC-USDT', position_side='LONG', margin_type='ISOLATED',
+                            target_quantity='3', target_margin='165')
+            with self.assertRaises(TimeoutError):
+                x._sync_collateral('epoch', contract)
+            self.assertEqual(posts[0]['amount'], '15.0000')
+            self.assertEqual(posts[0]['positionId'], '12345')
+            # The next cycle reads actual margin; it cannot issue another POST.
+            x._sync_collateral('epoch', contract)
+            self.assertEqual(len(posts), 1)
+            with sqlite3.connect(x.journal_path) as db:
+                self.assertEqual(db.execute('SELECT count(*) FROM copy_margin_dispatch WHERE result IS NULL').fetchone()[0], 0)
+
+    def test_ambiguous_unapplied_margin_transfer_stays_fenced_and_budget_is_not_bypassed(self):
+        with tempfile.TemporaryDirectory() as root:
+            x = BingXDemoExecution('key','secret',root+'/vst.sqlite',allocation=300,
+                source_client=None,source_address='test',trading_enabled=True)
+            x.verify_account_identity = Mock()
+            x.equity = Mock(return_value=D('489.8475'))
+            position = dict(positionId='12345',positionAmt='3',positionSide='LONG',
+                            isolated=True,initialMargin='150')
+            x._positions = Mock(return_value=[position])
+            x._request = Mock(return_value=[position])
+            c = dict(symbol='BTC-USDT',position_side='LONG',margin_type='ISOLATED',
+                     target_quantity='3',target_margin='301')
+            with self.assertRaisesRegex(CopyBlocked,'aggregate_demo_margin'):
+                x._sync_collateral('epoch',c)
+            self.assertTrue(all(call.args[0] == 'GET' for call in x._request.call_args_list))
+            c['target_margin'] = '165'
+            def request(method,path,**kw):
+                if method == 'GET':return [position]
+                raise TimeoutError('unknown outcome')
+            x._request = Mock(side_effect=request)
+            with self.assertRaises(TimeoutError):x._sync_collateral('epoch',c)
+            with self.assertRaisesRegex(ReconciliationRequired,'never repeat blindly'):
+                x._sync_collateral('epoch',c)
+            self.assertEqual(sum(call.args[0]=='POST' for call in x._request.call_args_list),1)
     def test_additional_demo_source_keeps_primary_journal_and_has_distinct_peer_path(self):
         primary = Path('/data/bingx-vst-97e/hyperliquid-bingx-demo.sqlite')
         paths = demo_journal_paths(primary, ['0x'+'1'*40, '0x'+'2'*40])
@@ -168,10 +237,20 @@ class DemoTests(unittest.TestCase):
     def test_underwater_source_is_scaled_down_to_allocated_margin(self):
         x=self.make()
         x.equity=lambda:D('100000')
+        x._request=Mock(return_value=[])
         account={'marginSummary':{'accountValue':'1648','totalMarginUsed':'1860'}}
         ratio=x.copy_ratio(account,D('300'))
         self.assertEqual((ratio*D('1860')).quantize(D('.000001')),D('297'))
         self.assertLess(ratio,D('300')/D('1648'))
+
+    def test_new_peer_uses_remaining_shared_budget_and_counts_isolated_collateral_without_pnl(self):
+        x = self.make()
+        x.equity = Mock(return_value=D('489.8475'))
+        x._request = Mock(return_value=[{'positionAmt':'1','initialMargin':'200'}])
+        account = {'marginSummary':{'accountValue':'1000','totalMarginUsed':'800'},
+                   'assetPositions':[{'position':{'marginUsed':'800','unrealizedPnl':'-400',
+                                                  'leverage':{'type':'isolated'}}}]}
+        self.assertEqual(x.copy_ratio(account,D(300))*D(1200),D(99))
 
     def test_demo_copies_absence_of_stop_without_inventing_one(self):
         a,o,r=fixture();o=[]

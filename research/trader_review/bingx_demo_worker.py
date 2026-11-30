@@ -24,6 +24,7 @@ class BingXDemoExecution(StrictBingXExecution):
     required_source_protection = False
     copy_executed_entries_only = True
     adverse_entry_limit = Decimal('.002')
+    supports_isolated_collateral = True
 
     def __init__(self, *args, allocation, **kwargs):
         if kwargs.pop('environment', 'demo') != 'demo':
@@ -33,6 +34,10 @@ class BingXDemoExecution(StrictBingXExecution):
             raise ValueError('Invalid allocation')
         self._next_margin_check = 0.0
         super().__init__(*args, environment='demo', **kwargs)
+        with sqlite3.connect(self.journal_path) as db:
+            db.execute('CREATE TABLE IF NOT EXISTS copy_margin_dispatch '
+                       '(id INTEGER PRIMARY KEY,epoch TEXT,position_id TEXT,symbol TEXT,'
+                       'before_margin TEXT,target_margin TEXT,quantity TEXT,result TEXT)')
 
     @property
     def api_origin(self):
@@ -61,9 +66,22 @@ class BingXDemoExecution(StrictBingXExecution):
         # Scale DOWN to fit actual allocated demo funds; leave 1% for fees.
         denominator = max(Decimal(summary['accountValue']),
                           Decimal(summary['totalMarginUsed']))
+        collateral = Decimal(0)
+        for row in account.get('assetPositions', []):
+            p = row['position']
+            margin = number(p['marginUsed'])
+            if p.get('leverage', {}).get('type') == 'isolated':
+                margin -= number(p['unrealizedPnl'])
+            collateral += margin
+        denominator = max(denominator, collateral)
         if denominator <= 0:
             raise CopyBlocked('invalid_source_capital')
-        return min(capital, self.contract_capital()) * Decimal('.99') / denominator
+        used = sum((number(p['initialMargin'], positive=True)
+                    for p in self._request('GET', 'user/positions') if number(p['positionAmt'])), Decimal(0))
+        available = min(capital, self.contract_capital()) - used
+        if available <= 0:
+            raise CopyBlocked('aggregate_demo_margin_exceeds_300_allocation')
+        return available * Decimal('.99') / denominator
 
     def opening_parameters(self, signal_id, symbol, side, quantity, deadline_ms):
         if self.has_submission(signal_id):
@@ -85,9 +103,104 @@ class BingXDemoExecution(StrictBingXExecution):
         source = next(p['position'] for p in account['assetPositions']
                       if p['position']['coin'] == symbol.removesuffix('-USDT'))
         additional = quantity * Decimal(str(rules['price'])) / Decimal(str(source['leverage']['value']))
+        if source['leverage'].get('type') == 'isolated':
+            # Added source collateral is part of the shared budget, not a
+            # reason to silently copy the leverage without its backing funds.
+            collateral = number(source['marginUsed']) - number(source['unrealizedPnl'])
+            additional = max(additional, quantity * collateral / abs(number(source['szi'], positive=False)))
         if used + additional > self.contract_capital():
             raise CopyBlocked('aggregate_demo_margin_exceeds_300_allocation')
         return super().opening_parameters(signal_id, symbol, side, quantity, deadline_ms)
+
+    def _margin_position(self, symbol, position_id=None):
+        positions = self._positions(symbol)
+        if not positions:
+            return None
+        if (len(positions) != 1 or positions[0].get('isolated') is not True
+                or (position_id is not None and str(positions[0].get('positionId')) != position_id)):
+            raise ReconciliationRequired('Isolated margin position identity differs')
+        return positions[0]
+
+    def _recover_margins(self):
+        # No duplicate margin transfer after timeouts or process restarts.
+        with sqlite3.connect(self.journal_path) as db:
+            for identity, position_id, symbol, target, quantity in db.execute(
+                    'SELECT id,position_id,symbol,target_margin,quantity FROM copy_margin_dispatch '
+                    'WHERE result IS NULL').fetchall():
+                position = self._margin_position(symbol, position_id)
+                if position is not None and (
+                        abs(number(position['initialMargin']) - number(target)) > Decimal('.01')
+                        or abs(number(position['positionAmt'])) != number(quantity)):
+                    raise ReconciliationRequired('Isolated margin transfer unconfirmed; never repeat blindly')
+                db.execute('UPDATE copy_margin_dispatch SET result=? WHERE id=?',
+                           (json.dumps({'verified': position, 'flat': position is None}), identity))
+
+    def _sync_collateral(self, epoch, contract):
+        if contract['margin_type'] != 'ISOLATED':
+            return
+        self.verify_account_identity()
+        self._recover_margins()
+        position = self._margin_position(contract['symbol'])
+        if position is None:
+            raise ReconciliationRequired('Isolated collateral position disappeared')
+        if (abs(number(position['positionAmt'])) != number(contract['target_quantity'])
+                or position.get('positionSide') not in (contract['position_side'], 'BOTH')):
+            raise ReconciliationRequired('Isolated collateral quantity/side differs')
+        position_id = str(position.get('positionId', ''))
+        if not position_id.isdigit():
+            raise ReconciliationRequired('Isolated collateral position ID missing')
+        before = number(position['initialMargin'], positive=True)
+        target = number(contract['target_margin'], positive=True).quantize(Decimal('.0001'), rounding=ROUND_FLOOR)
+        delta = target - before
+        if abs(delta) <= Decimal('.01'):
+            return
+        if not self.trading_enabled:
+            raise CopyBlocked('isolated_margin_mutation_disabled')
+        # Check the account-wide allocation again just before the transfer.
+        used = Decimal(0)
+        for p in self._request('GET', 'user/positions'):
+            if number(p['positionAmt']):
+                used += number(p['initialMargin'], positive=True)
+        if used + max(delta, Decimal(0)) > self.contract_capital():
+            raise CopyBlocked('aggregate_demo_margin_exceeds_300_allocation')
+        with sqlite3.connect(self.journal_path) as db:
+            dispatch = db.execute('INSERT INTO copy_margin_dispatch '
+                '(epoch,position_id,symbol,before_margin,target_margin,quantity) VALUES (?,?,?,?,?,?)',
+                (epoch, position_id, contract['symbol'], str(before), str(target),
+                 str(abs(number(position['positionAmt']))))).lastrowid
+            db.commit()  # Persist BEFORE a non-idempotent transfer.
+        self._request('POST', 'trade/positionMargin', symbol=contract['symbol'],
+                      positionId=position_id, positionSide=contract['position_side'],
+                      amount=format(abs(delta), 'f'), type=1 if delta > 0 else 2)
+        self._recover_margins()
+        print(json.dumps({'copy_status': 'isolated_collateral_verified', 'symbol': contract['symbol'],
+                          'dispatch_id': dispatch, 'target_margin': str(target)}), flush=True)
+
+    def adopt_entry_children(self, signal_id):
+        super().adopt_entry_children(signal_id)
+        with sqlite3.connect(self.journal_path) as db:
+            row = db.execute('SELECT epoch,contract FROM copy_entry_children WHERE signal_id=?',
+                             (signal_id,)).fetchone()
+        if row:
+            contract = json.loads(row[1])
+            # A terminal partial entry has less exposure than its original
+            # contract. Preserve the source collateral per unit of size.
+            positions = self._positions(contract['symbol']) if contract['margin_type'] == 'ISOLATED' else []
+            if positions:
+                qty = abs(number(positions[0]['positionAmt']))
+                contract['target_margin'] = str(number(contract['target_margin']) * qty /
+                                                 number(contract['target_quantity'], positive=True))
+                contract['target_quantity'] = str(qty)
+                self._sync_collateral(row[0], contract)
+
+    def synchronize_exits(self, copy_db):
+        self._recover_margins()
+        super().synchronize_exits(copy_db)
+        with sqlite3.connect(self.journal_path) as db:
+            contracts = db.execute('SELECT epoch,payload FROM copy_contracts').fetchall()
+        for epoch, payload in contracts:
+            if copy_db.execute('SELECT 1 FROM copied_positions WHERE epoch=?', (epoch,)).fetchone():
+                self._sync_collateral(epoch, json.loads(payload))
 
     def entry_price_parameters(self, side, source_price, rules):
         tick = number(rules['price_tick'], positive=True)

@@ -135,7 +135,8 @@ class CopyContract:
 
 def compile_contract(account, orders, coin, target_equity, rules, *, observed_ms,
                      now_ms=None, ratio=None, target_quantity=None, require_protection=True,
-                     copy_executed_entries_only=False, for_exit_sync=False):
+                     copy_executed_entries_only=False, for_exit_sync=False,
+                     allow_isolated_collateral=False):
     now_ms = time.time_ns() // 1_000_000 if now_ms is None else now_ms
     if not isinstance(observed_ms, int) or not 0 <= now_ms - observed_ms <= 5000:
         raise CopyBlocked('stale_or_future_source_snapshot')
@@ -177,15 +178,18 @@ def compile_contract(account, orders, coin, target_equity, rules, *, observed_ms
             price_resolution = Decimal(1).scaleb(entry_price.as_tuple().exponent)
             rounding = abs(source_qty) * price_resolution / 2
             tolerance = Decimal('.01') + min(rounding, initial_margin * Decimal('.0001'))
-            adjusted = (collateral <= 0
-                        or abs(collateral - reported_collateral) > tolerance
-                        or abs(collateral - initial_margin) > tolerance)
+            verified_collateral = (collateral > 0
+                                   and abs(collateral - reported_collateral) <= tolerance)
+            adjusted = (not verified_collateral or abs(collateral - initial_margin) > tolerance)
         except CopyBlocked:
             adjusted = True
-        if adjusted and not for_exit_sync:
+            verified_collateral = False
+        if adjusted and not for_exit_sync and not (allow_isolated_collateral and verified_collateral):
             raise CopyBlocked('isolated_collateral_requires_separate_verified_transfer')
         # BingX establishes initial margin from its own execution price.
         target_margin = qty * price / leverage
+        if allow_isolated_collateral and verified_collateral:
+            target_margin = collateral * qty / abs(source_qty)
     if target_margin > target_equity and not (for_exit_sync and margin_type == 'ISOLATED'):
         raise CopyBlocked('insufficient_proportional_margin')
     tick = number(rules['price_tick'], positive=True)

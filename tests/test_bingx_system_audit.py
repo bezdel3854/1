@@ -12,6 +12,27 @@ import tests.test_bingx_partial_entry as support
 
 
 class SystemAuditTests(unittest.TestCase):
+    def test_multiple_demo_sources_forward_the_shared_allocation_into_actual_sizing(self):
+        databases = []
+        workers = []
+        for index in range(2):
+            db = sqlite3.connect(':memory:')
+            databases.append(db)
+            db.executescript('CREATE TABLE copy_entry_children(adopted INTEGER);'
+                            'CREATE TABLE copy_exit_dispatch(result TEXT);')
+            workers.append((types.SimpleNamespace(address=str(index)), types.SimpleNamespace(db=db),
+                types.SimpleNamespace(environment='demo',allocation=D(300),copy_executed_entries_only=False)))
+        row = (1,json.dumps({'updatedAt':1}),None)
+        try:
+            with patch('research.trader_review.bingx_copy_worker.synchronize',return_value=True), \
+                    patch('research.trader_review.bingx_copy_worker.pending_rows',return_value=[row]), \
+                    patch('research.trader_review.bingx_copy_worker.cycle') as cycle:
+                cycle_sources(workers,min_equity=D(10),allowed_symbols=None)
+                self.assertEqual(cycle.call_count,2)
+                self.assertEqual([c.kwargs['copy_allocation'] for c in cycle.call_args_list],[D(300),D(300)])
+        finally:
+            for db in databases:db.close()
+
     def test_partial_close_restart_matrix_long_short_and_partial_full_source_exits(self):
         scenarios = 0
         for short in (False, True):

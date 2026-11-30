@@ -40,7 +40,11 @@ def snapshot(execution, paths, now_ms=None):
             raise ValueError('Invalid positions')
         result.update(account_uid_verified=True, actual_exchange_equity=str(equity),
                       exchange_positions=sum(Decimal(p['positionAmt']) != 0 for p in positions),
-                      exchange_open_orders=len(execution._orders(None)))
+                      exchange_open_orders=len(execution._orders(None)),
+                      positions=[{k: p[k] for k in ('symbol', 'positionSide', 'positionAmt',
+                          'isolated', 'leverage', 'avgPrice', 'markPrice', 'initialMargin',
+                          'unrealizedProfit') if k in p}
+                          for p in positions if Decimal(p['positionAmt']) != 0])
     except Exception as error:
         # Never expose exchange messages, signed URLs or credentials in diagnostics.
         result['exchange_check_error'] = type(error).__name__
