@@ -35,7 +35,32 @@ def terminal_entry_signature(order):
             number(order.get('origQty'), positive=True), number(order.get('executedQty')))
 
 
-def source_snapshot(client, address):
+def source_only_grew(before, after):
+    """Allow executed adds only; preserve coin set, direction and leverage settings.
+
+    Isolated rawUsd changes mechanically with filled size. The newer complete
+    account response is subsequently certified by compile_contract, including
+    its collateral identity and target budget; it is never combined with old PnL.
+    """
+    a = [r['position'] for r in before.get('assetPositions', [])]
+    b = [r['position'] for r in after.get('assetPositions', [])]
+    old, new = {p['coin']: p for p in a}, {p['coin']: p for p in b}
+    if len(old) != len(a) or len(new) != len(b) or old.keys() != new.keys():
+        return False
+    for coin, p in old.items():
+        q = new[coin]
+        size, latest = number(p['szi']), number(q['szi'])
+        if size * latest <= 0 or abs(latest) < abs(size):
+            return False
+        lev, refreshed = dict(p.get('leverage', {})), dict(q.get('leverage', {}))
+        if abs(latest) > abs(size):
+            lev.pop('rawUsd', None); refreshed.pop('rawUsd', None)
+        if lev != refreshed:
+            return False
+    return True
+
+
+def source_snapshot(client, address, *, allow_entry_growth=False):
     started = time.time_ns() // 1_000_000
     def pair(pool):
         account = pool.submit(client.get, 'clearinghouseState', user=address)
@@ -48,7 +73,8 @@ def source_snapshot(client, address):
     ended = time.time_ns() // 1_000_000
     if ended - verified_started > 5000 or ended - started > 15000:
         raise CopyBlocked('source_snapshot_too_slow')
-    if source_signature(a) != source_signature(b) or orders != second_orders:
+    stable = source_signature(a) == source_signature(b)
+    if (not stable and not (allow_entry_growth and source_only_grew(a, b))) or orders != second_orders:
         raise CopyBlocked('source_changed_during_snapshot')
     return b, second_orders, verified_started
 
@@ -164,7 +190,8 @@ class StrictBingXExecution(BingXExecution):
         # Fetch target rules first so the source snapshot is fresh at compile.
         rules = self._rules(symbol)
         equity = self.contract_capital()
-        account, orders, stamp = source_snapshot(self.source_client, self.source_address)
+        account, orders, stamp = source_snapshot(self.source_client, self.source_address,
+            allow_entry_growth=not for_exit_sync and self.copy_executed_entries_only)
         return compile_contract(account, orders, symbol.removesuffix('-USDT'),
                                 equity, rules, observed_ms=stamp,
                                 ratio=ratio, target_quantity=quantity,

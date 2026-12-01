@@ -13,6 +13,44 @@ from tests.test_bingx_freshness import FakeExecution
 
 
 class CopyParityTests(unittest.TestCase):
+    def test_entry_snapshot_growth_keeps_order_changes_and_exit_sync_strict(self):
+        import copy
+        from research.trader_review.strict_bingx_copy import source_snapshot
+        from research.trader_review.full_copy_contract import CopyBlocked
+        a = dict(assetPositions=[dict(position=dict(coin='BTC',szi='10',leverage=dict(type='cross',value=2)))])
+        b = copy.deepcopy(a);b['assetPositions'][0]['position']['szi']='11'
+        class Source:
+            def __init__(self, change_order=False):self.accounts=0;self.orders=0;self.change_order=change_order
+            def get(self, kind, **kwargs):
+                if kind=='clearinghouseState':
+                    self.accounts+=1
+                    return copy.deepcopy(a if self.accounts==1 else b)
+                self.orders+=1
+                return [{'oid':1}] if self.change_order and self.orders==2 else []
+        self.assertEqual(source_snapshot(Source(),'test',allow_entry_growth=True)[0],b)
+        with self.assertRaisesRegex(CopyBlocked,'source_changed'):
+            source_snapshot(Source(),'test')
+        with self.assertRaisesRegex(CopyBlocked,'source_changed'):
+            source_snapshot(Source(True),'test',allow_entry_growth=True)
+
+    def test_snapshot_growth_exception_never_accepts_reduction_reversal_or_settings_change(self):
+        import copy
+        from research.trader_review.strict_bingx_copy import source_only_grew
+        a = dict(assetPositions=[dict(position=dict(coin='XPL',szi='-141763',
+            leverage=dict(type='isolated',value=1,rawUsd='200000')))])
+        b = copy.deepcopy(a)
+        b['assetPositions'][0]['position'].update(szi='-1560592',
+            leverage=dict(type='isolated',value=1,rawUsd='300000'))
+        self.assertTrue(source_only_grew(a,b))
+        for change in (dict(szi='-1'),dict(szi='1560592'),dict(szi='0'),
+                       dict(leverage=dict(type='isolated',value=2,rawUsd='300000')),
+                       dict(leverage=dict(type='cross',value=1))):
+            c=copy.deepcopy(b);c['assetPositions'][0]['position'].update(change)
+            self.assertFalse(source_only_grew(a,c))
+        self.assertFalse(source_only_grew(a,dict(assetPositions=[])))
+        c=copy.deepcopy(a);c['assetPositions'][0]['position']['leverage']['rawUsd']='300000'
+        self.assertFalse(source_only_grew(a,c))
+
     def test_xpl_short_grows_between_checks_without_increasing_planned_entry(self):
         from research.trader_review.full_copy_contract import compile_contract
         from tests.test_bingx_partial_entry import TerminalEntryTests

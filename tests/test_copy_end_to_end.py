@@ -1,0 +1,409 @@
+"""Whole worker/SQLite/signed HTTP replay against an independent local exchange.
+
+No production endpoint or credential is used. Only network routing is replaced;
+normalization, batching, sizing, contracts, dispatch and recovery are real code.
+"""
+import copy
+import hashlib
+import hmac
+import json
+import socket
+import sqlite3
+import tempfile
+import threading
+import time
+import unittest
+import urllib.request
+from decimal import Decimal as D, ROUND_DOWN
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import parse_qsl, urlsplit
+
+from research.trader_review.bingx_copy_worker import cycle_sources
+from research.trader_review.bingx_demo_worker import BingXDemoExecution
+from research.trader_review.bingx_execution import HyperliquidBingXCopy
+from research.trader_review.finmonster_feed import Observer
+from research.trader_review.hyperliquid_feed import FillObserver, PublicInfo
+
+
+class ExchangeModel:
+    def __init__(self):
+        self.wallets = {}
+        self.positions, self.orders, self.settings, self.collateral = {}, {}, {}, {}
+        self.calls, self.failures = [], []
+        self.next_id = 1000
+        self.zero_next = self.drop_next = False
+        self.source_reads = 0
+        self.grow_at_read = None
+        self.fail_source_once = False
+        self.uid = '39793606'
+        self.drop_margin_once = False
+        self.equity = '489.8475'
+
+    def source(self, address):
+        return self.wallets.setdefault(address, dict(fills=[], positions={}, exits=[], isolated={}))
+
+    def fill(self, address, coin, side, quantity, *, price='100', oid=None, stamp=None):
+        w = self.source(address)
+        prior = w['positions'].get(coin, D(0))
+        q = D(quantity)
+        stamp = stamp or time.time_ns()//1000000
+        f = dict(coin=coin, side=side, sz=str(q), px=price, time=stamp,
+                 tid=len(w['fills'])+1, oid=oid or len(w['fills'])+1, startPosition=str(prior))
+        w['fills'].append(f)
+        w['positions'][coin] = prior + (q if side == 'B' else -q)
+        return f
+
+    def position_rows(self):
+        rows = []
+        for symbol, qty in self.positions.items():
+            if not qty:
+                continue
+            lev, margin = self.settings.get(symbol, (2, 'CROSSED'))
+            rows.append(dict(symbol=symbol, positionId='12345', positionAmt=str(qty),
+                availableAmt=str(abs(qty)), positionSide='LONG' if qty > 0 else 'SHORT',
+                markPrice='100', leverage=lev, isolated=margin=='ISOLATED',
+                initialMargin=str(self.collateral.get(symbol,abs(qty)*100/D(lev)))))
+        return rows
+
+    def new_order(self, p, *, execution=False):
+        self.next_id += 1
+        row = dict(p, orderId=str(self.next_id), origQty=p['quantity'], executedQty='0', status='NEW')
+        if execution:
+            qty = D(p['quantity'])
+            zero = ((self.zero_next or (p.get('timeInForce')=='FOK' and
+                    (D(p['price']) < 100 if p['side']=='BUY' else D(p['price']) > 100)))
+                    and p.get('reduceOnly') != 'true')
+            self.zero_next = False
+            row.update(status='CANCELLED' if zero else 'FILLED', executedQty='0' if zero else str(qty), avgPrice='100')
+            if not zero:
+                symbol = p['symbol']
+                before = self.positions.get(symbol,D(0))
+                self.positions[symbol] = before + (qty if p['side']=='BUY' else -qty)
+                if symbol in self.collateral:
+                    self.collateral[symbol] = (self.collateral[symbol]*abs(self.positions[symbol])/abs(before)
+                                               if before and p.get('reduceOnly')=='true'
+                                               else self.collateral[symbol]+qty*100/D(self.settings[symbol][0]))
+                for key in ('stopLoss', 'takeProfit'):
+                    if key in p:
+                        child = json.loads(p[key])
+                        self.new_order(dict(symbol=p['symbol'], side='SELL' if p['side']=='BUY' else 'BUY',
+                            positionSide=p['positionSide'], quantity=p['quantity'], reduceOnly='true', **child))
+        self.orders[row['orderId']] = row
+        return row
+
+    def request(self, method, path, p, body):
+        self.calls.append((method, path, copy.deepcopy(p)))
+        if path == '/info':
+            w = self.source(body['user'])
+            if body['type'] == 'userFillsByTime':
+                return [f for f in w['fills'] if body['startTime'] <= f['time'] <= body['endTime']]
+            if body['type'] == 'frontendOpenOrders':
+                return w['exits']
+            if body['type'] == 'clearinghouseState':
+                self.source_reads += 1
+                if self.source_reads == self.grow_at_read:
+                    self.fill(body['user'],'BTC','B','1')
+                positions=[]
+                for c,q in w['positions'].items():
+                    if not q: continue
+                    lev=dict(type='cross',value=2)
+                    margin=abs(q)*50
+                    if c in w['isolated']:
+                        margin=D(w['isolated'][c]);lev=dict(type='isolated',value=1,rawUsd=str(margin-q*100))
+                    positions.append(dict(position=dict(coin=c,szi=str(q),marginUsed=str(margin),
+                        entryPx='100',unrealizedPnl='0',leverage=lev)))
+                return dict(marginSummary=dict(accountValue='1000', totalMarginUsed='500'),assetPositions=positions)
+            raise AssertionError(body)
+        path = path.split('/', 4)[-1]
+        symbol = p.get('symbol')
+        lev, margin = self.settings.get(symbol, (20, 'ISOLATED'))
+        if path == 'uid': return dict(uid=self.uid)
+        if path == 'user/balance': return [dict(asset='VST', equity=self.equity)]
+        if path == 'user/positions': return [r for r in self.position_rows() if not symbol or r['symbol']==symbol]
+        if path == 'quote/contracts':
+            return [dict(symbol=symbol, quantityPrecision=3, pricePrecision=1, tradeMinQuantity='.001', tradeMinUSDT='2')]
+        if path == 'quote/price': return dict(symbol=symbol, price='100')
+        if path == 'quote/premiumIndex': return dict(symbol=symbol, markPrice='100')
+        if path == 'positionSide/dual': return dict(dualSidePosition=False)
+        if path == 'trade/leverage':
+            if method == 'POST': self.settings[symbol] = (int(p['leverage']), margin)
+            lev = self.settings.get(symbol, (lev, margin))[0]
+            return dict(longLeverage=lev, shortLeverage=lev, maxLongLeverage=100, maxShortLeverage=100)
+        if path == 'trade/marginType':
+            if method == 'POST': self.settings[symbol] = (lev, p['marginType'])
+            return dict(marginType=self.settings.get(symbol, (lev, margin))[1])
+        if path == 'trade/openOrders':
+            return dict(orders=[r for r in self.orders.values() if r['status']=='NEW' and (not symbol or r['symbol']==symbol)])
+        if path == 'trade/positionMargin':
+            before = self.collateral.get(symbol,abs(self.positions[symbol])*100/D(self.settings[symbol][0]))
+            self.collateral[symbol]=before+(D(p['amount']) if p['type']=='1' else -D(p['amount']))
+            if self.drop_margin_once:
+                self.drop_margin_once=False
+                return None
+            return dict(success=True)
+        if path == 'trade/cancelReplace':
+            self.orders[p['cancelOrderId']]['status'] = 'CANCELLED'
+            new = self.new_order({k:v for k,v in p.items() if k not in ('cancelOrderId','cancelReplaceMode')})
+            return dict(cancelResult='SUCCESS', newOrderResult='SUCCESS', newOrderId=new['orderId'])
+        if path == 'trade/order':
+            if method == 'POST':
+                cid = p.get('clientOrderId')
+                if cid and any(o.get('clientOrderId')==cid for o in self.orders.values()):
+                    raise AssertionError('duplicate order POST')
+                row = self.new_order(p, execution=p['type']=='MARKET' or p.get('timeInForce')=='FOK')
+                if self.drop_next:
+                    self.drop_next=False
+                    return None
+                return dict(order=row)
+            row = next(o for o in self.orders.values() if (o['orderId']==p.get('orderId')
+                       or (p.get('clientOrderId') and o.get('clientOrderId')==p['clientOrderId'])))
+            if method == 'DELETE': row['status']='CANCELLED'
+            return dict(order=row)
+        raise AssertionError((method,path,p))
+
+
+class WorkerHTTPTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.model = model = ExchangeModel()
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args): pass
+            def do_GET(self): self.respond()
+            def do_POST(self): self.respond()
+            def do_DELETE(self): self.respond()
+            def respond(self):
+                try:
+                    url = urlsplit(self.path)
+                    p = dict(parse_qsl(url.query))
+                    body = json.loads(self.rfile.read(int(self.headers['Content-Length']))) if int(self.headers.get('Content-Length',0)) else {}
+                    if url.path != '/info':
+                        signature = p.pop('signature')
+                        canonical = '&'.join(f'{k}={v}' for k,v in sorted(p.items()))
+                        assert signature == hmac.new(b'test-secret', canonical.encode(), hashlib.sha256).hexdigest()
+                        assert self.headers['X-BX-APIKEY']=='test-key'
+                    data = model.request(self.command,url.path,p,body)
+                    if data is None:
+                        self.connection.shutdown(socket.SHUT_RDWR)
+                        self.connection.close()
+                        return
+                    response = data if url.path=='/info' else dict(code=0,data=data)
+                    raw = json.dumps(response).encode()
+                    self.send_response(200);self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw)
+                except Exception as e:
+                    model.failures.append(repr(e))
+                    self.send_error(500)
+        self.server = ThreadingHTTPServer(('127.0.0.1',0),Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever,daemon=True)
+        self.thread.start()
+        original = urllib.request.urlopen
+        def route(req, **kw):
+            url = urlsplit(req.full_url)
+            assert url.hostname in ('api.hyperliquid.xyz','open-api-vst.bingx.com'), url.hostname
+            if url.hostname == 'api.hyperliquid.xyz' and model.fail_source_once:
+                body=json.loads(req.data)
+                if body.get('type')=='userFillsByTime':
+                    model.fail_source_once=False
+                    raise OSError('injected source outage')
+            local = urllib.request.Request(f'http://127.0.0.1:{self.server.server_port}'+url.path+('?' + url.query if url.query else ''),
+                data=req.data,headers=dict(req.header_items()),method=req.method)
+            return original(local,**kw)
+        self.patches = [patch('urllib.request.urlopen',route),patch('research.trader_review.bingx_execution.urlopen',route)]
+        for p in self.patches:p.start()
+        self.addresses = ['0x'+'1'*40,'0x'+'2'*40]
+        self.paths = [Path(self.tmp.name)/f'{i}.sqlite' for i in range(2)]
+        self.observers = [Observer(str(p),a,'HTTP integration') for p,a in zip(self.paths,self.addresses)]
+        self.restart()
+        self.cycle()  # Fresh baseline: no historical execution may become an entry.
+
+    def restart(self):
+        self.workers=[]
+        for i,(p,a,o) in enumerate(zip(self.paths,self.addresses,self.observers)):
+            x=BingXDemoExecution('test-key','test-secret',str(p),allocation=300,trading_enabled=True,
+                source_client=PublicInfo(),source_address=a,expected_uid='39793606')
+            x.peer_journals=[q for q in self.paths if q!=p]
+            self.workers.append((FillObserver(o.db,a),HyperliquidBingXCopy(o.db,x,1),x))
+
+    def cycle(self):
+        cycle_sources(self.workers,min_equity=D(10),allowed_symbols=None)
+        self.assertEqual(self.model.failures,[])
+
+    def tearDown(self):
+        for p in self.patches:p.stop()
+        for o in self.observers:o.db.close()
+        self.server.shutdown();self.server.server_close();self.thread.join()
+        self.tmp.cleanup()
+
+    def add(self, coin, side, q, *, source=0, **kwargs):
+        return self.model.fill(self.addresses[source],coin,side,q,**kwargs)
+
+    def entries(self):
+        return [r for r in self.model.orders.values() if r.get('timeInForce')=='FOK']
+
+    def test_raw_fill_to_exchange_add_partial_full_exit_and_restart(self):
+        self.add('BTC','B','10')
+        self.cycle()
+        initial = self.model.positions['BTC-USDT']
+        self.assertGreater(initial,0)
+        self.restart();self.cycle()
+        self.assertEqual(len(self.entries()),1)
+        self.add('BTC','B','5')
+        self.cycle()
+        total = self.model.positions['BTC-USDT']
+        self.assertGreater(total,initial)
+        self.add('BTC','A','7.5')
+        self.cycle()
+        self.assertEqual(self.model.positions['BTC-USDT'],(total/2).quantize(D('.001'),rounding=ROUND_DOWN))
+        self.restart();self.add('BTC','A','7.5');self.cycle();self.cycle()
+        self.assertEqual(self.model.positions['BTC-USDT'],0)
+        self.assertEqual(self.observers[0].db.execute('SELECT count(*) FROM copied_positions').fetchone()[0],0)
+        self.assertEqual(len(self.entries()),2)
+
+    def test_add_arriving_between_source_snapshot_reads_is_not_a_contract_amendment(self):
+        self.add('BTC','B','10')
+        self.model.grow_at_read=4
+        self.cycle()
+        self.assertEqual(len(self.entries()),1)
+        self.assertEqual(D(self.entries()[0]['quantity']),D('2.970'))
+        self.cycle()
+        self.assertEqual(len(self.entries()),2)
+        self.assertEqual(self.model.positions['BTC-USDT'],D('3.267'))
+
+    def test_fragmented_same_order_out_of_order_trade_ids_produces_one_entry(self):
+        stamp=time.time_ns()//1000000
+        for q in ('2','3','5'):self.add('BTC','B',q,stamp=stamp,oid=99)
+        rows=self.model.source(self.addresses[0])['fills']
+        rows[0]['tid'],rows[1]['tid'],rows[2]['tid']=9,7,2
+        rows.reverse()
+        self.cycle()
+        self.assertEqual(len(self.entries()),1)
+        self.assertEqual(self.model.positions['BTC-USDT'],D('2.970'))
+        self.restart();self.cycle();self.assertEqual(len(self.entries()),1)
+
+    def test_source_poll_outage_does_not_consume_new_fill(self):
+        self.add('BTC','B','10')
+        before=self.observers[0].db.execute("SELECT value FROM meta WHERE key='hl_cursor'").fetchone()[0]
+        self.model.fail_source_once=True
+        self.cycle()
+        self.assertEqual(len(self.entries()),0)
+        self.assertEqual(self.observers[0].db.execute("SELECT value FROM meta WHERE key='hl_cursor'").fetchone()[0],before)
+        self.restart();self.cycle()
+        self.assertEqual(len(self.entries()),1)
+
+    def test_wrong_account_identity_blocks_every_exchange_mutation(self):
+        self.model.uid='999'
+        self.add('BTC','B','10');self.cycle()
+        self.assertFalse(any(m!='GET' and path!='/info' for m,path,p in self.model.calls))
+        self.assertEqual(len(self.entries()),0)
+
+    def test_triggered_stop_and_later_source_close_cannot_close_twice(self):
+        source=self.model.source(self.addresses[0])
+        source['exits']=[dict(oid=100,coin='BTC',side='A',sz='0',isPositionTpsl=True,
+            reduceOnly=True,isTrigger=True,orderType='Stop Market',triggerPx='90',limitPx='90',children=[],tif=None)]
+        self.add('BTC','B','10');self.cycle()
+        stop=next(o for o in self.model.orders.values() if o['status']=='NEW')
+        stop.update(status='FILLED',executedQty=stop['origQty'])
+        self.model.positions['BTC-USDT']=D(0)
+        self.restart();self.cycle();self.cycle()
+        self.add('BTC','A','10');source['exits']=[];self.cycle();self.cycle()
+        self.assertEqual(self.model.positions['BTC-USDT'],0)
+        self.assertFalse(any(o['type']=='MARKET' for o in self.model.orders.values()))
+
+    def test_accepted_close_lost_response_restarts_without_duplicate_reduction(self):
+        self.add('BTC','A','10');self.cycle()
+        self.add('BTC','B','10');self.model.drop_next=True;self.cycle()
+        self.assertEqual(self.model.positions['BTC-USDT'],0)
+        self.restart();self.cycle();self.cycle()
+        reductions=[o for o in self.model.orders.values() if o.get('reduceOnly')=='true']
+        self.assertEqual(len(reductions),1)
+        self.assertEqual(self.observers[0].db.execute('SELECT count(*) FROM copied_positions').fetchone()[0],0)
+
+    def test_short_attached_protection_amendment_add_and_cleanup(self):
+        source=self.model.source(self.addresses[0])
+        source['exits']=[dict(oid=100+i,coin='BTC',side='B',sz='0',isPositionTpsl=True,
+            reduceOnly=True,isTrigger=True,orderType=kind,triggerPx=price,limitPx=price,
+            children=[],tif=None) for i,(kind,price) in enumerate([
+                ('Stop Market','110'),('Take Profit Market','90')])]
+        self.add('BTC','A','10');self.cycle()
+        self.assertEqual(len([o for o in self.model.orders.values() if o['status']=='NEW']),2)
+        self.assertEqual(self.model.settings['BTC-USDT'],(2,'CROSSED'))
+        self.assertIn('stopLoss',self.entries()[0]);self.assertIn('takeProfit',self.entries()[0])
+        source['exits'][0]['triggerPx']=source['exits'][0]['limitPx']='111'
+        self.restart();self.cycle()
+        self.assertTrue(any(o.get('stopPrice')== '111.0' or o.get('stopPrice')==111
+                            or o.get('stopPrice')=='111' for o in self.model.orders.values() if o['status']=='NEW'))
+        self.add('BTC','A','2');self.cycle();self.cycle()
+        self.assertEqual(len(self.entries()),2)
+        self.add('BTC','B','6');self.cycle();self.cycle()
+        self.add('BTC','B','6');source['exits']=[];self.cycle();self.cycle()
+        self.assertEqual(self.model.positions['BTC-USDT'],0)
+        self.assertFalse(any(o['status']=='NEW' for o in self.model.orders.values()))
+        self.assertEqual(self.observers[0].db.execute('SELECT count(*) FROM copy_exit_dispatch WHERE result IS NULL').fetchone()[0],0)
+
+    def test_two_sources_share_budget_and_cannot_own_same_symbol(self):
+        self.add('BTC','B','10');self.cycle()
+        self.add('ETH','A','10',source=1);self.cycle()
+        self.assertGreater(self.model.positions['BTC-USDT'],0)
+        self.assertLess(self.model.positions['ETH-USDT'],0)
+        self.assertLessEqual(sum(D(p['initialMargin']) for p in self.model.position_rows()),300)
+        self.add('BTC','A','10',source=1);self.cycle()
+        self.assertEqual(len([o for o in self.entries() if o['symbol']=='BTC-USDT']),1)
+        reasons=[r[0] for r in self.observers[1].db.execute('SELECT reason FROM copy_skips')]
+        self.assertIn('symbol_reserved_by_another_trader',reasons)
+
+    def test_isolated_extra_collateral_transfer_recovers_after_restart(self):
+        self.model.source(self.addresses[0])['isolated']['BTC']='1500'
+        self.add('BTC','A','10');self.cycle()
+        self.assertLess(self.model.positions.get('BTC-USDT',0),0)
+        transfers=[c for c in self.model.calls if c[1].endswith('trade/positionMargin')]
+        self.assertEqual(len(transfers),1)
+        self.assertLessEqual(sum(D(p['initialMargin']) for p in self.model.position_rows()),300)
+        self.restart();self.cycle()
+        self.assertEqual(len([c for c in self.model.calls if c[1].endswith('trade/positionMargin')]),1)
+        self.add('BTC','B','10');self.cycle();self.cycle()
+        self.assertEqual(self.model.positions['BTC-USDT'],0)
+
+    def test_isolated_margin_accepted_but_response_lost_is_not_transferred_twice(self):
+        self.model.source(self.addresses[0])['isolated']['BTC']='1500'
+        self.model.drop_margin_once=True
+        self.add('BTC','A','10');self.cycle()
+        self.assertEqual(len([c for c in self.model.calls if c[1].endswith('trade/positionMargin')]),1)
+        self.restart();self.cycle();self.cycle()
+        self.assertEqual(len([c for c in self.model.calls if c[1].endswith('trade/positionMargin')]),1)
+        self.assertEqual(len(self.entries()),1)
+        self.assertEqual(self.observers[0].db.execute('SELECT count(*) FROM copy_margin_dispatch WHERE result IS NULL').fetchone()[0],0)
+        self.assertEqual(self.observers[0].db.execute('SELECT count(*) FROM copied_positions').fetchone()[0],1)
+
+    def test_adverse_price_fok_zero_and_better_price_fills_without_late_replay(self):
+        self.add('BTC','B','10',price='99');self.cycle()
+        self.assertEqual(self.entries()[0]['executedQty'],'0')
+        self.restart();self.cycle();self.assertEqual(len(self.entries()),1)
+        self.add('ETH','B','10',price='101',source=1);self.cycle()
+        self.assertGreater(self.model.positions['ETH-USDT'],0)
+        self.assertEqual(self.observers[0].db.execute('SELECT count(*) FROM copied_positions').fetchone()[0],0)
+        self.assertEqual(len(self.entries()),2)
+
+    def test_accepted_entry_lost_response_restarts_without_duplicate_post(self):
+        self.add('BTC','A','10')
+        self.model.drop_next=True
+        self.cycle()
+        self.assertEqual(len(self.entries()),1)
+        self.restart();self.cycle()
+        self.assertEqual(len(self.entries()),1)
+        self.assertLess(self.model.positions['BTC-USDT'],0)
+        self.add('BTC','B','10');self.cycle();self.cycle()
+        self.assertEqual(self.model.positions['BTC-USDT'],0)
+
+    def test_zero_fok_add_leaves_no_late_order_and_partial_exit_uses_actual_size(self):
+        self.add('BTC','A','10');self.cycle()
+        initial=abs(self.model.positions['BTC-USDT'])
+        self.model.zero_next=True
+        self.add('BTC','A','10');self.cycle()
+        self.assertEqual(abs(self.model.positions['BTC-USDT']),initial)
+        self.restart();self.cycle();self.assertEqual(len(self.entries()),2)
+        self.add('BTC','B','10');self.cycle()
+        self.assertEqual(abs(self.model.positions['BTC-USDT']),(initial/2).quantize(D('.001')))
+        self.add('BTC','B','10');self.cycle();self.cycle()
+        self.assertEqual(self.model.positions['BTC-USDT'],0)
+
