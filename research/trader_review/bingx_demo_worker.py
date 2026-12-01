@@ -112,6 +112,24 @@ class BingXDemoExecution(StrictBingXExecution):
             raise CopyBlocked('aggregate_demo_margin_exceeds_300_allocation')
         return super().opening_parameters(signal_id, symbol, side, quantity, deadline_ms)
 
+    def verify_refreshed_entry_budget(self, contract, quantity, price):
+        # The refreshed contract covers the total resulting target position,
+        # including verified isolated collateral. Count other positions once.
+        used = Decimal(0)
+        same = Decimal(0)
+        for p in self._request('GET', 'user/positions'):
+            if not number(p['positionAmt']):
+                continue
+            margin = abs(number(p['positionAmt'])) * number(p['markPrice'], positive=True) / number(p['leverage'], positive=True)
+            if p.get('isolated') is True:
+                margin = max(margin, number(p.get('initialMargin'), positive=True))
+            if p['symbol'] == contract.symbol:
+                same += margin
+            else:
+                used += margin
+        if used + max(same, number(contract.target_margin, positive=True)) > self.contract_capital():
+            raise CopyBlocked('aggregate_demo_margin_exceeds_300_allocation')
+
     def _margin_position(self, symbol, position_id=None):
         positions = self._positions(symbol)
         if not positions:

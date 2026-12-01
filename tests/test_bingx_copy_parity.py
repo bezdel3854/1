@@ -13,6 +13,112 @@ from tests.test_bingx_freshness import FakeExecution
 
 
 class CopyParityTests(unittest.TestCase):
+    def test_xpl_short_grows_between_checks_without_increasing_planned_entry(self):
+        from research.trader_review.full_copy_contract import compile_contract
+        from tests.test_bingx_partial_entry import TerminalEntryTests
+        case = TerminalEntryTests()
+        case.setUp()
+        try:
+            rules = dict(price='.045781', price_tick='.000001', quantity_step='1',
+                         minimum_quantity='1', minimum_notional='2')
+            def contract(size):
+                # Replay the morning XPL sequence's first/final source sizes;
+                # collateral is held fixed to isolate the concurrent-add race.
+                collateral = D('114892')
+                account = dict(marginSummary=dict(accountValue='150000'), assetPositions=[
+                    dict(position=dict(coin='XPL', szi=str(-size), entryPx='.045781',
+                        marginUsed=str(collateral), unrealizedPnl='0',
+                        leverage=dict(type='isolated', value=1,
+                            rawUsd=str(collateral+size*D('.045781')))))])
+                return compile_contract(account, [], 'XPL', 300, rules, observed_ms=1000,
+                    now_ms=1000, ratio=D('.001'), target_quantity=141,
+                    require_protection=False, allow_isolated_collateral=True)
+            first, latest = contract(D(141763)), contract(D(1560592))
+            case.x.adverse_entry_limit = D('.002')
+            case.x._rules = lambda _: rules
+            case.x._contract = Mock(side_effect=[first, latest])
+            case.x.verify_refreshed_entry_budget = Mock()
+            event = dict(case.event, symbol='XPLUSDT', side='SELL', quantity='141763', price='.045781')
+            case.x.set_context(event,D(0),D('.001'))
+            params = case.x.opening_parameters('entry','XPL-USDT','SELL',D(141),None)
+            self.assertEqual(params['timeInForce'],'FOK')
+            saved = json.loads(case.db.execute('SELECT payload FROM copy_contracts').fetchone()[0])
+            self.assertEqual((saved['source_quantity'], saved['target_quantity']),('1560592','141'))
+            self.assertEqual(saved['position_side'],'SHORT')
+            self.assertEqual(case.entry_posts(),0)
+            case.x.verify_refreshed_entry_budget.assert_called_once()
+        finally:
+            case.tearDown()
+
+    def test_source_growth_during_settings_keeps_original_entry_and_latest_margin(self):
+        from dataclasses import replace
+        from tests.test_bingx_partial_entry import TerminalEntryTests
+        case = TerminalEntryTests()
+        case.setUp()
+        try:
+            case.status, case.execution, case.keep_attachments = 'FILLED', D('.850'), True
+            original, calls = case.contract, []
+            def growing(symbol, ratio, quantity, **kwargs):
+                c = original(symbol, ratio, quantity, **kwargs)
+                if not kwargs.get('for_exit_sync'):
+                    calls.append(c)
+                    if len(calls) > 1:
+                        c = replace(c, source_quantity='110', target_margin='60')
+                return c
+            case.x._contract = growing
+            case.x.verify_refreshed_entry_budget = Mock()
+            self.assertEqual(case.apply(), D('.850'))
+            self.assertEqual(case.entry_posts(), 1)
+            saved = json.loads(case.db.execute('SELECT payload FROM copy_contracts').fetchone()[0])
+            self.assertEqual((saved['source_quantity'], saved['target_margin']), ('110', '60'))
+            self.assertEqual(D(saved['target_quantity']), D('.850'))
+            case.x.verify_refreshed_entry_budget.assert_called_once()
+            self.assertIsNone(case.apply())
+            self.assertEqual(case.entry_posts(), 1)
+        finally:
+            case.tearDown()
+
+    def test_reduction_settings_or_protection_change_still_blocks_before_post(self):
+        from dataclasses import replace
+        from tests.test_bingx_partial_entry import TerminalEntryTests
+        from research.trader_review.full_copy_contract import CopyBlocked
+        for change in ({'source_quantity': '1'}, {'leverage': 10},
+                       {'margin_type': 'ISOLATED'}, {'position_side': 'SHORT'}, {'exits': ()}):
+            with self.subTest(change=change):
+                case = TerminalEntryTests()
+                case.setUp()
+                try:
+                    original, calls = case.contract, []
+                    def changed(symbol, ratio, quantity, **kwargs):
+                        c = original(symbol, ratio, quantity, **kwargs)
+                        calls.append(c)
+                        return replace(c, **change) if len(calls) > 1 else c
+                    case.x._contract = changed
+                    with self.assertRaisesRegex(CopyBlocked, 'source_contract_changed_before_dispatch'):
+                        case.x.opening_parameters('entry', 'BTC-USDT', 'BUY', D('.850'), None)
+                    self.assertEqual(case.entry_posts(), 0)
+                finally:
+                    case.tearDown()
+
+    def test_refreshed_demo_budget_counts_peer_and_existing_position_once(self):
+        from dataclasses import replace
+        from research.trader_review.bingx_demo_worker import BingXDemoExecution
+        from research.trader_review.full_copy_contract import CopyBlocked, compile_contract
+        from tests.test_full_copy_contract import fixture
+        with tempfile.TemporaryDirectory() as root:
+            x = BingXDemoExecution('key', 'secret', root+'/demo.sqlite', allocation=300,
+                source_client=None, source_address='test')
+            x.contract_capital = Mock(return_value=D(300))
+            x._request = Mock(return_value=[
+                dict(symbol='ETH-USDT', positionAmt='1', markPrice='100', leverage='1'),
+                dict(symbol='BTC-USDT', positionAmt='1', markPrice='100', leverage='1',
+                     isolated=True, initialMargin='120')])
+            a,o,r = fixture()
+            c = compile_contract(a,o,'BTC',300,r,observed_ms=1000,now_ms=1000)
+            x.verify_refreshed_entry_budget(replace(c,target_margin='190'),D(1),D(100))
+            with self.assertRaisesRegex(CopyBlocked,'aggregate_demo_margin'):
+                x.verify_refreshed_entry_budget(replace(c,target_margin='201'),D(1),D(100))
+
     def test_zero_fill_live_add_rebases_partial_exit_without_reposting_or_dropping_owned_stops(self):
         from tests.test_bingx_partial_entry import TerminalEntryTests
         case = TerminalEntryTests()

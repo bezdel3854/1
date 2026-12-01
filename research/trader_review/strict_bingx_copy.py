@@ -3,7 +3,7 @@
 Never run this module to enable trading automatically. The worker's explicit
 order flag is still required. Unsupported source semantics block new exposure.
 """
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, ROUND_FLOOR, ROUND_CEILING
 import hashlib
@@ -185,6 +185,11 @@ class StrictBingXExecution(BingXExecution):
         if committed + order_margin > self.contract_capital():
             raise CopyBlocked('entry_exceeds_live_margin_allocation')
 
+    def verify_refreshed_entry_budget(self, contract, quantity, price):
+        positions = [p for p in self._request('GET', 'user/positions')
+                     if number(p['positionAmt']) != 0]
+        self.verify_live_margin_budget(positions, quantity, contract.leverage, price)
+
     def entry_brackets(self, contract):
         try:
             return contract.entry_brackets(require_pair=False)
@@ -285,7 +290,18 @@ class StrictBingXExecution(BingXExecution):
         # Recheck source settings/orders after changing exchange configuration.
         latest = self._contract(symbol, ratio, actual + quantity)
         if latest.fingerprint() != contract.fingerprint():
-            raise CopyBlocked('source_contract_changed_before_dispatch')
+            # Executed adds may grow the source while target settings are being
+            # configured. Keep this fill's immutable target quantity; later
+            # fills remain separate journaled signals. Never accept a reduction,
+            # reversal, settings change or amended protection through this path.
+            unchanged = replace(latest, source_quantity=contract.source_quantity)
+            if (number(latest.source_quantity, positive=True)
+                    < number(contract.source_quantity, positive=True)
+                    or unchanged.fingerprint() != contract.fingerprint()):
+                raise CopyBlocked('source_contract_changed_before_dispatch')
+            self.verify_refreshed_entry_budget(latest, quantity, max(
+                source_price, number(rules['price'], positive=True)))
+            contract = latest
         if self.account_stream is not None:
             self.account_stream.require_ready()
         epoch = event['positionId']
