@@ -28,6 +28,8 @@ def snapshot(execution, paths, now_ms=None):
                 'pending_signals': db.execute(
                     'SELECT count(*) FROM copy_plans p LEFT JOIN copied_signals s ON s.id=p.id '
                     'LEFT JOIN copy_skips k ON k.id=p.id WHERE s.id IS NULL AND k.id IS NULL').fetchone()[0],
+                'buffered_entries': (db.execute('SELECT count(*) FROM copy_buffered_entries').fetchone()[0]
+                    if db.execute("SELECT 1 FROM sqlite_master WHERE name='copy_buffered_entries'").fetchone() else 0),
                 'active_exposure_gaps': (db.execute('SELECT count(*) FROM copy_exposure_gaps g '
                     'JOIN copied_positions p ON p.epoch=g.epoch').fetchone()[0]
                     if db.execute("SELECT 1 FROM sqlite_master WHERE name='copy_exposure_gaps'").fetchone() else 0),

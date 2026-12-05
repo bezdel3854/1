@@ -216,7 +216,12 @@ def compile_contract(account, orders, coin, target_equity, rules, *, observed_ms
         whole = o.get('isPositionTpsl') is True and number(o.get('sz', '0')) == 0
         source_exit_qty = abs(source_qty) if whole else number(o['sz'], positive=True)
         if source_exit_qty > abs(source_qty):
-            raise CopyBlocked('source_exit_exceeds_position')
+            if not copy_executed_entries_only:
+                raise CopyBlocked('source_exit_exceeds_position')
+            # A reduce-only source order can cover a position still being
+            # filled. Mirror only the quantity that can actually reduce the
+            # confirmed position, retaining its exact side/type/trigger/price.
+            source_exit_qty = abs(source_qty)
         q = qty if whole else scaled_quantity(source_exit_qty, ratio, rules['quantity_step'], rules['minimum_quantity'], rules['minimum_notional'], price)
         if copy_executed_entries_only:
             # Separately rounded entry fills can leave less size on BingX.

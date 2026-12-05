@@ -211,6 +211,21 @@ class ContractTests(unittest.TestCase):
         self.account['assetPositions'][0]['position']['marginUsed']='500.1'
         self.assertEqual(c.fingerprint(),self.compile().fingerprint())
 
+    def test_only_reduce_only_execution_follow_mode_caps_oversized_exits(self):
+        account, orders, rules=fixture()
+        order=dict(oid=55,coin='BTC',side='A',sz='1000',reduceOnly=True,
+                   isPositionTpsl=False,isTrigger=False,orderType='Limit',limitPx='110',tif='Gtc')
+        with self.assertRaisesRegex(CopyBlocked,'source_exit_exceeds_position'):
+            compile_contract(account,[order],'BTC',300,rules,observed_ms=1000,now_ms=1000,
+                             require_protection=False)
+        c=compile_contract(account,[order],'BTC',300,rules,observed_ms=1000,now_ms=1000,
+            ratio=D('.1'),target_quantity=D('.7'),require_protection=False,copy_executed_entries_only=True)
+        self.assertEqual(D(c.exits[0].quantity),D('.7'))
+        self.assertEqual((c.exits[0].kind,c.exits[0].price),('LIMIT','110'))
+        with self.assertRaisesRegex(CopyBlocked,'source_exit_wrong_side'):
+            compile_contract(account,[{**order,'side':'B'}],'BTC',300,rules,observed_ms=1000,now_ms=1000,
+                             require_protection=False,copy_executed_entries_only=True)
+
     def test_snapshot_refuses_source_position_race(self):
         class Source:
             count=0

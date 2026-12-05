@@ -285,6 +285,97 @@ class WorkerHTTPTests(unittest.TestCase):
         self.assertEqual(self.model.positions['BTC-USDT'],D('2.970'))
         self.restart();self.cycle();self.assertEqual(len(self.entries()),1)
 
+    def test_tiny_parts_across_milliseconds_and_polls_grow_only_unsent_batch(self):
+        stamp=time.time_ns()//1000000
+        self.add('BTC','B','.001',stamp=stamp,oid=99)
+        self.add('BTC','B','.001',stamp=stamp+1,oid=99)
+        time.sleep(.005)
+        self.cycle()
+        self.assertEqual(len(self.entries()),0)
+        db=self.observers[0].db
+        self.assertEqual(db.execute('SELECT count(*) FROM copy_skips').fetchone()[0],0)
+        self.assertEqual(db.execute('SELECT count(*) FROM copy_buffered_entries').fetchone()[0],1)
+        self.restart();self.add('BTC','B','9.998',oid=99);self.cycle()
+        self.assertEqual(len(self.entries()),1)
+        self.assertEqual(self.model.positions['BTC-USDT'],D('2.970'))
+        self.assertEqual(db.execute('SELECT count(*) FROM copy_buffered_entries').fetchone()[0],0)
+        self.restart();self.cycle();self.assertEqual(len(self.entries()),1)
+
+    def test_claimed_demo_batch_is_frozen_when_more_fills_arrive_before_recovery(self):
+        stamp=time.time_ns()//1000000
+        self.add('BTC','B','5',stamp=stamp,oid=99)
+        self.add('BTC','B','5',stamp=stamp+1,oid=99)
+        time.sleep(.005)
+        self.model.drop_next=True;self.cycle()
+        self.assertEqual(len(self.entries()),1)
+        self.assertEqual(D(self.entries()[0]['quantity']),D('2.970'))
+        self.add('BTC','B','1',oid=99);self.restart();self.cycle();self.cycle()
+        self.assertEqual(len(self.entries()),2)
+        self.assertEqual(self.model.positions['BTC-USDT'],D('3.267'))
+
+    def test_minimum_buffer_cannot_starve_other_position_close_or_advance_past_it(self):
+        self.add('ETH','B','10');self.cycle()
+        self.add('BTC','B','.001',oid=99)
+        self.add('ETH','A','10');self.cycle()
+        self.assertEqual(self.model.positions['ETH-USDT'],0)
+        self.assertNotIn('BTC-USDT',self.model.positions)
+        self.restart();self.add('BTC','B','9.999',oid=99);self.cycle()
+        self.assertEqual(self.model.positions['BTC-USDT'],D('2.970'))
+        reductions=[o for o in self.model.orders.values() if o.get('reduceOnly')=='true']
+        self.assertEqual(len(reductions),1)
+
+    def test_tiny_add_before_partial_close_rebases_before_reduction_not_after_it(self):
+        self.add('BTC','B','10');self.cycle()
+        stamp=time.time_ns()//1000000
+        self.add('BTC','B','.001',stamp=stamp,oid=99)
+        self.add('BTC','A','5.0005',stamp=stamp+1,oid=100)
+        time.sleep(.005);self.cycle()
+        self.assertEqual(self.model.positions['BTC-USDT'],D('1.485'))
+        db=self.observers[0].db
+        self.assertEqual(db.execute('SELECT reason FROM copy_skips').fetchone()[0],
+                         'source_reduced_before_minimum')
+        self.restart();self.add('BTC','A','5.0005');self.cycle();self.cycle()
+        self.assertEqual(self.model.positions['BTC-USDT'],0)
+
+    def test_minimum_buffer_expires_without_late_entry(self):
+        self.add('BTC','B','.001');self.cycle()
+        self.assertEqual(len(self.entries()),0)
+        current=time.time_ns()
+        with patch('research.trader_review.bingx_execution.time.time_ns',return_value=current+31000000000):
+            self.restart();self.cycle()
+        self.assertEqual(len(self.entries()),0)
+        db=self.observers[0].db
+        self.assertEqual(db.execute('SELECT reason FROM copy_skips').fetchone()[0],'stale_entry')
+        self.assertEqual(db.execute('SELECT count(*) FROM copy_buffered_entries').fetchone()[0],0)
+
+    def test_tiny_closed_epoch_is_not_reopened_or_allowed_to_block_next_epoch(self):
+        stamp=time.time_ns()//1000000
+        self.add('BTC','B','.001',oid=99,stamp=stamp)
+        self.add('BTC','A','.001',oid=100,stamp=stamp+1)
+        self.add('BTC','B','10',oid=101,stamp=stamp+2)
+        time.sleep(.005);self.cycle()
+        self.assertEqual(len(self.entries()),1)
+        self.assertEqual(self.model.positions['BTC-USDT'],D('2.970'))
+        self.assertEqual(self.observers[0].db.execute('SELECT reason FROM copy_skips').fetchone()[0],
+                         'source_closed_before_minimum')
+
+    def test_oversized_reduce_only_exit_tracks_current_size_without_blocking_entry(self):
+        source=self.model.source(self.addresses[0])
+        source['exits']=[dict(oid=100,coin='BTC',side='A',sz='1000',isPositionTpsl=False,
+            reduceOnly=True,isTrigger=False,orderType='Limit',limitPx='110',children=[],tif='Gtc')]
+        self.add('BTC','B','10');self.cycle()
+        self.assertEqual(len(self.entries()),1)
+        active=[o for o in self.model.orders.values() if o['status']=='NEW']
+        self.assertEqual(len(active),1)
+        self.assertEqual(D(active[0]['origQty']),self.model.positions['BTC-USDT'])
+        self.assertEqual((active[0]['type'],active[0]['price'],active[0]['reduceOnly']),('LIMIT','110','true'))
+        self.add('BTC','B','2');self.cycle();self.cycle()
+        active=[o for o in self.model.orders.values() if o['status']=='NEW']
+        self.assertEqual(len(active),1)
+        self.assertEqual(D(active[0]['origQty']),self.model.positions['BTC-USDT'])
+        self.add('BTC','A','12');source['exits']=[];self.cycle();self.cycle()
+        self.assertEqual(self.model.positions['BTC-USDT'],0)
+
     def test_source_poll_outage_does_not_consume_new_fill(self):
         self.add('BTC','B','10')
         before=self.observers[0].db.execute("SELECT value FROM meta WHERE key='hl_cursor'").fetchone()[0]
