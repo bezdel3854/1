@@ -720,5 +720,10 @@ class HyperliquidBingXCopy:
             self.db.execute("INSERT INTO copied_signals VALUES (?)", (signal_id,))
             if partial_entry:
                 self.execution.commit_partial_ratio(self.db, epoch, ratio)
+        # A confirmed exchange fill must be owned in the durable position
+        # journal BEFORE a separate collateral transfer can fail. Otherwise
+        # the worker cannot process the source's subsequent risk reductions.
+        if action == 'OPEN' and hasattr(self.execution, 'after_entry_commit'):
+            self.execution.after_entry_commit(signal_id)
         return remaining
 

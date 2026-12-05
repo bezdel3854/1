@@ -39,6 +39,7 @@ class ExchangeModel:
         self.fail_source_once = False
         self.uid = '39793606'
         self.drop_margin_once = False
+        self.unapplied_margin_once = False
         self.equity = '489.8475'
 
     def source(self, address):
@@ -137,6 +138,9 @@ class ExchangeModel:
         if path == 'trade/openOrders':
             return dict(orders=[r for r in self.orders.values() if r['status']=='NEW' and (not symbol or r['symbol']==symbol)])
         if path == 'trade/positionMargin':
+            if self.unapplied_margin_once:
+                self.unapplied_margin_once=False
+                return dict(success=False)
             before = self.collateral.get(symbol,abs(self.positions[symbol])*100/D(self.settings[symbol][0]))
             self.collateral[symbol]=before+(D(p['amount']) if p['type']=='1' else -D(p['amount']))
             if self.drop_margin_once:
@@ -374,6 +378,36 @@ class WorkerHTTPTests(unittest.TestCase):
         self.assertEqual(len(self.entries()),1)
         self.assertEqual(self.observers[0].db.execute('SELECT count(*) FROM copy_margin_dispatch WHERE result IS NULL').fetchone()[0],0)
         self.assertEqual(self.observers[0].db.execute('SELECT count(*) FROM copied_positions').fetchone()[0],1)
+
+    def test_unconfirmed_margin_cannot_hide_accepted_position_or_starve_source_exit(self):
+        self.model.source(self.addresses[0])['isolated']['BTC']='1500'
+        self.model.unapplied_margin_once=True
+        self.add('BTC','A','10');self.cycle()
+        self.assertLess(self.model.positions.get('BTC-USDT',0),0)
+        self.assertEqual(self.observers[0].db.execute('SELECT count(*) FROM copied_positions').fetchone()[0],1)
+        self.assertEqual(self.observers[0].db.execute('SELECT count(*) FROM copied_signals').fetchone()[0],1)
+        self.restart();self.add('BTC','B','10');self.cycle();self.cycle()
+        self.assertEqual(self.model.positions['BTC-USDT'],0)
+        self.assertEqual(len([c for c in self.model.calls if c[1].endswith('trade/positionMargin')]),1)
+        self.assertEqual(self.observers[0].db.execute('SELECT count(*) FROM copy_margin_dispatch WHERE result IS NULL').fetchone()[0],0)
+
+    def test_legacy_uncommitted_entry_with_pending_margin_recovers_then_closes_once(self):
+        self.model.source(self.addresses[0])['isolated']['BTC']='1500'
+        self.model.unapplied_margin_once=True
+        self.add('BTC','A','10');self.cycle()
+        # Reconstruct the PRE-FIX crash state in this temporary test journal:
+        # parent and children confirmed, margin pending, fill not yet committed.
+        db=self.observers[0].db
+        with db:
+            db.execute('DELETE FROM copied_positions')
+            db.execute('DELETE FROM copied_signals')
+            db.execute("DELETE FROM meta WHERE key='bingx_copy_row'")
+        self.restart();self.add('BTC','B','10')
+        self.cycle();self.cycle();self.cycle()
+        self.assertEqual(self.model.positions['BTC-USDT'],0)
+        self.assertEqual(len(self.entries()),1)
+        self.assertEqual(len([o for o in self.model.orders.values() if o.get('reduceOnly')=='true']),1)
+        self.assertEqual(db.execute('SELECT count(*) FROM copy_margin_dispatch WHERE result IS NULL').fetchone()[0],0)
 
     def test_adverse_price_fok_zero_and_better_price_fills_without_late_replay(self):
         self.add('BTC','B','10',price='99');self.cycle()

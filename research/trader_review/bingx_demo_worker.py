@@ -194,8 +194,7 @@ class BingXDemoExecution(StrictBingXExecution):
         print(json.dumps({'copy_status': 'isolated_collateral_verified', 'symbol': contract['symbol'],
                           'dispatch_id': dispatch, 'target_margin': str(target)}), flush=True)
 
-    def adopt_entry_children(self, signal_id):
-        super().adopt_entry_children(signal_id)
+    def after_entry_commit(self, signal_id):
         with sqlite3.connect(self.journal_path) as db:
             row = db.execute('SELECT epoch,contract FROM copy_entry_children WHERE signal_id=?',
                              (signal_id,)).fetchone()
@@ -212,8 +211,16 @@ class BingXDemoExecution(StrictBingXExecution):
                 self._sync_collateral(row[0], contract)
 
     def synchronize_exits(self, copy_db):
-        self._recover_margins()
+        margin_error = None
+        try:
+            self._recover_margins()
+        except (OSError, ValueError, RuntimeError) as error:
+            margin_error = error
+        # An uncertain collateral transfer fences NEW exposure, but must not
+        # prevent ownership/protection reconciliation or source-driven exits.
         super().synchronize_exits(copy_db)
+        if margin_error is not None:
+            raise margin_error
         with sqlite3.connect(self.journal_path) as db:
             contracts = db.execute('SELECT epoch,payload FROM copy_contracts').fetchall()
         for epoch, payload in contracts:
