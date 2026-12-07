@@ -112,11 +112,15 @@ class CopyContract:
     target_margin: str
     exits: tuple[ExitOrder, ...]
     isolated_collateral_adjusted: bool = False
+    isolated_extra_margin: str | None = None
 
     def fingerprint(self):
         payload = asdict(self)
         # Mark price changes the margin amount without amending any order.
         payload.pop('source_margin'); payload.pop('target_margin')
+        # Like target_margin, this amount changes when the source adds fills;
+        # refreshed allocation checks validate it independently of order shape.
+        payload.pop('isolated_extra_margin')
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
     def entry_brackets(self, *, require_pair=True):
@@ -167,6 +171,7 @@ def compile_contract(account, orders, coin, target_equity, rules, *, observed_ms
     source_margin = number(p['marginUsed'], positive=True)
     target_margin = source_margin * ratio
     adjusted = False
+    extra_margin = None
     if margin_type == 'ISOLATED':
         # Compare collateral before unrealized PnL to the ordinary entry
         # margin. The entry price published by the source may be rounded.
@@ -189,7 +194,11 @@ def compile_contract(account, orders, coin, target_equity, rules, *, observed_ms
         # BingX establishes initial margin from its own execution price.
         target_margin = qty * price / leverage
         if allow_isolated_collateral and verified_collateral:
-            target_margin = collateral * qty / abs(source_qty)
+            # Transfer only the source's deliberate collateral adjustment.
+            # The target's own execution price establishes its base margin.
+            extra_margin = str((collateral - initial_margin) * qty / abs(source_qty)
+                               if adjusted else Decimal(0))
+            target_margin = qty * price / leverage + number(extra_margin)
     if target_margin > target_equity and not (for_exit_sync and margin_type == 'ISOLATED'):
         raise CopyBlocked('insufficient_proportional_margin')
     tick = number(rules['price_tick'], positive=True)
@@ -259,7 +268,7 @@ def compile_contract(account, orders, coin, target_equity, rules, *, observed_ms
         raise CopyBlocked('source_has_no_take_profit')
     return CopyContract(coin+'-USDT', 'LONG' if long else 'SHORT', int(leverage), margin_type,
                         str(abs(source_qty)), str(qty), str(source_margin), str(target_margin),
-                        tuple(sorted(exits, key=lambda x: x.source_id)), adjusted)
+                        tuple(sorted(exits, key=lambda x: x.source_id)), adjusted, extra_margin)
 
 
 def verify_target_settings(contract, leverage, margin):

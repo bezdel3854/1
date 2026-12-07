@@ -21,6 +21,70 @@ from research.trader_review.bingx_copy_worker import batch_executed_entries
 
 
 class DemoTests(unittest.TestCase):
+    def test_normal_isolated_slippage_never_dispatches_margin_transfer(self):
+        # Replay the production BTC base margin at its actual BingX fill.
+        with tempfile.TemporaryDirectory() as root:
+            x = BingXDemoExecution('key','secret',root+'/vst.sqlite',allocation=300,
+                source_client=None,source_address='test',trading_enabled=True)
+            x.verify_account_identity = Mock()
+            position = dict(positionId='12345',positionAmt='0.0127',positionSide='SHORT',
+                            isolated=True,initialMargin='295.3830',avgPrice='46517',leverage=2)
+            x._positions = Mock(return_value=[position])
+            x._request = Mock(side_effect=AssertionError('No collateral POST or extra account read expected'))
+            contract = dict(symbol='BTC-USDT',position_side='SHORT',margin_type='ISOLATED',
+                target_quantity='.0127',target_margin='295.55',isolated_collateral_adjusted=False,
+                isolated_extra_margin='0')
+            x._sync_collateral('epoch',contract)
+            # Deployed legacy contracts also carry the explicit normal flag.
+            contract.pop('isolated_extra_margin');x._sync_collateral('epoch',contract)
+            x._request.assert_not_called()
+
+    def test_extra_collateral_uses_own_fill_price_and_removes_source_slippage(self):
+        with tempfile.TemporaryDirectory() as root:
+            x = BingXDemoExecution('key','secret',root+'/vst.sqlite',allocation=300,
+                source_client=None,source_address='test',trading_enabled=True)
+            x.verify_account_identity=Mock();x.equity=Mock(return_value=D('500'))
+            position=dict(positionId='12345',positionAmt='3',positionSide='LONG',isolated=True,
+                          initialMargin='151.5',avgPrice='101',leverage=2)
+            x._positions=Mock(side_effect=lambda _: [dict(position)])
+            transfers=[]
+            def request(method,path,**kw):
+                if method=='GET':return [dict(position)]
+                transfers.append(kw);position['initialMargin']=str(D(position['initialMargin'])+D(kw['amount']))
+                return dict(symbol='BTC-USDT',amount=kw['amount'],type=1)
+            x._request=request
+            c=dict(symbol='BTC-USDT',position_side='LONG',margin_type='ISOLATED',
+                target_quantity='3',target_margin='165',isolated_collateral_adjusted=True,
+                isolated_extra_margin='15')
+            x._sync_collateral('epoch',c);x._sync_collateral('epoch',c)
+            self.assertEqual(len(transfers),1)
+            self.assertEqual(D(transfers[0]['amount']),D('15'))
+            self.assertEqual(D(position['initialMargin']),D('166.5'))
+
+    def test_removed_source_collateral_uses_target_basis_and_reconciles_once(self):
+        with tempfile.TemporaryDirectory() as root:
+            x=BingXDemoExecution('key','secret',root+'/vst.sqlite',allocation=300,
+                source_client=None,source_address='test',trading_enabled=True)
+            x.verify_account_identity=Mock();x.equity=Mock(return_value=D('500'))
+            p=dict(positionId='12345',positionAmt='3',positionSide='SHORT',isolated=True,
+                   initialMargin='151.5',avgPrice='101',leverage=2)
+            x._positions=Mock(side_effect=lambda _: [dict(p)])
+            posts=[]
+            def request(method,path,**kw):
+                if method=='GET':return [dict(p)]
+                posts.append(kw);p['initialMargin']=str(D(p['initialMargin'])-D(kw['amount']))
+                raise TimeoutError('accepted reduction, response lost')
+            x._request=request
+            c=dict(symbol='BTC-USDT',position_side='SHORT',margin_type='ISOLATED',
+                   target_quantity='3',target_margin='135',isolated_collateral_adjusted=True,
+                   isolated_extra_margin='-15')
+            with self.assertRaises(TimeoutError):x._sync_collateral('epoch',c)
+            x._sync_collateral('epoch',c)
+            self.assertEqual(len(posts),1)
+            self.assertEqual(posts[0]['type'],2)
+            self.assertEqual(D(posts[0]['amount']),D('15'))
+            self.assertEqual(D(p['initialMargin']),D('136.5'))
+
     def test_verified_added_isolated_collateral_is_preserved_in_demo_contract_only(self):
         account, orders, rules = fixture()
         account['assetPositions'][0]['position'].update(entryPx='100', marginUsed='565',

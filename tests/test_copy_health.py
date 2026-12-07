@@ -30,6 +30,8 @@ class HealthTests(unittest.TestCase):
                     INSERT INTO copy_entry_children VALUES(0);
                     CREATE TABLE copy_exit_dispatch(result TEXT);
                     INSERT INTO copy_exit_dispatch VALUES(NULL);
+                    CREATE TABLE copy_margin_dispatch(result TEXT);
+                    INSERT INTO copy_margin_dispatch VALUES(NULL),('{}');
                 """)
             before = path.read_bytes()
             execution = Mock()
@@ -45,6 +47,7 @@ class HealthTests(unittest.TestCase):
             self.assertEqual(result['sources'][0]['pending_entries'], 1)
             self.assertEqual(result['sources'][0]['pending_exits'], 1)
             self.assertEqual(result['sources'][0]['pending_signals'], 1)
+            self.assertEqual(result['sources'][0]['pending_margin'], 1)
             execution._request.assert_called_once_with('GET', 'user/positions')
             self.assertEqual(path.read_bytes(), before)
             execution.verify_account_identity.side_effect = RuntimeError('secret-key')

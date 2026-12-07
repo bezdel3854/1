@@ -41,6 +41,7 @@ class ExchangeModel:
         self.drop_margin_once = False
         self.unapplied_margin_once = False
         self.equity = '489.8475'
+        self.execution_price = D('100')
 
     def source(self, address):
         return self.wallets.setdefault(address, dict(fills=[], positions={}, exits=[], isolated={}))
@@ -65,7 +66,8 @@ class ExchangeModel:
             rows.append(dict(symbol=symbol, positionId='12345', positionAmt=str(qty),
                 availableAmt=str(abs(qty)), positionSide='LONG' if qty > 0 else 'SHORT',
                 markPrice='100', leverage=lev, isolated=margin=='ISOLATED',
-                initialMargin=str(self.collateral.get(symbol,abs(qty)*100/D(lev)))))
+                avgPrice=str(self.execution_price),
+                initialMargin=str(self.collateral.get(symbol,abs(qty)*self.execution_price/D(lev)))))
         return rows
 
     def new_order(self, p, *, execution=False):
@@ -77,7 +79,7 @@ class ExchangeModel:
                     (D(p['price']) < 100 if p['side']=='BUY' else D(p['price']) > 100)))
                     and p.get('reduceOnly') != 'true')
             self.zero_next = False
-            row.update(status='CANCELLED' if zero else 'FILLED', executedQty='0' if zero else str(qty), avgPrice='100')
+            row.update(status='CANCELLED' if zero else 'FILLED', executedQty='0' if zero else str(qty), avgPrice=str(self.execution_price))
             if not zero:
                 symbol = p['symbol']
                 before = self.positions.get(symbol,D(0))
@@ -85,7 +87,7 @@ class ExchangeModel:
                 if symbol in self.collateral:
                     self.collateral[symbol] = (self.collateral[symbol]*abs(self.positions[symbol])/abs(before)
                                                if before and p.get('reduceOnly')=='true'
-                                               else self.collateral[symbol]+qty*100/D(self.settings[symbol][0]))
+                                               else self.collateral[symbol]+qty*self.execution_price/D(self.settings[symbol][0]))
                 for key in ('stopLoss', 'takeProfit'):
                     if key in p:
                         child = json.loads(p[key])
@@ -457,6 +459,18 @@ class WorkerHTTPTests(unittest.TestCase):
         self.restart();self.cycle()
         self.assertEqual(len([c for c in self.model.calls if c[1].endswith('trade/positionMargin')]),1)
         self.add('BTC','B','10');self.cycle();self.cycle()
+        self.assertEqual(self.model.positions['BTC-USDT'],0)
+
+    def test_normal_isolated_different_fill_price_completes_without_margin_dispatch(self):
+        self.model.execution_price=D('100.1')
+        self.model.source(self.addresses[0])['isolated']['BTC']='1000'
+        self.add('BTC','B','10');self.cycle()
+        self.assertGreater(self.model.positions['BTC-USDT'],0)
+        self.restart();self.cycle()
+        self.assertFalse(any(c[1].endswith('trade/positionMargin') for c in self.model.calls))
+        self.assertEqual(self.observers[0].db.execute(
+            'SELECT count(*) FROM copy_margin_dispatch').fetchone()[0],0)
+        self.add('BTC','A','10');self.cycle();self.cycle()
         self.assertEqual(self.model.positions['BTC-USDT'],0)
 
     def test_isolated_margin_accepted_but_response_lost_is_not_transferred_twice(self):

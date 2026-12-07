@@ -168,7 +168,18 @@ class BingXDemoExecution(StrictBingXExecution):
         if not position_id.isdigit():
             raise ReconciliationRequired('Isolated collateral position ID missing')
         before = number(position['initialMargin'], positive=True)
-        target = number(contract['target_margin'], positive=True).quantize(Decimal('.0001'), rounding=ROUND_FLOOR)
+        extra = contract.get('isolated_extra_margin')
+        if extra is not None or contract.get('isolated_collateral_adjusted') is False:
+            # Source/target fill prices differ. This is not a source margin
+            # adjustment and must never cause a compensating transfer.
+            base = (abs(number(position['positionAmt'])) * number(position['avgPrice'], positive=True)
+                    / number(position['leverage'], positive=True))
+            target = base + (number(extra) if extra is not None else Decimal(0))
+        else:
+            target = number(contract['target_margin'], positive=True)  # Legacy contracts.
+        if target <= 0:
+            raise CopyBlocked('invalid_target_isolated_collateral')
+        target = target.quantize(Decimal('.0001'), rounding=ROUND_FLOOR)
         delta = target - before
         if abs(delta) <= Decimal('.01'):
             return
@@ -207,6 +218,9 @@ class BingXDemoExecution(StrictBingXExecution):
                 qty = abs(number(positions[0]['positionAmt']))
                 contract['target_margin'] = str(number(contract['target_margin']) * qty /
                                                  number(contract['target_quantity'], positive=True))
+                if contract.get('isolated_extra_margin') is not None:
+                    contract['isolated_extra_margin'] = str(number(contract['isolated_extra_margin']) * qty /
+                                                           number(contract['target_quantity'], positive=True))
                 contract['target_quantity'] = str(qty)
                 self._sync_collateral(row[0], contract)
 
