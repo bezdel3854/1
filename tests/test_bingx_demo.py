@@ -16,11 +16,77 @@ from research.trader_review.bingx_demo_worker import BingXDemoExecution, confirm
 from research.trader_review.full_copy_contract import compile_contract, CopyBlocked
 from tests.test_full_copy_contract import fixture
 from tests.test_bingx_freshness import FakeExecution
-from research.trader_review.bingx_execution import EntryUnfilled, HyperliquidBingXCopy, ReconciliationRequired
+from research.trader_review.bingx_execution import BingXAPIError, EntryUnfilled, HyperliquidBingXCopy, ReconciliationRequired
 from research.trader_review.bingx_copy_worker import batch_executed_entries
 
 
 class DemoTests(unittest.TestCase):
+    def test_definitive_margin_refusal_is_not_pending_or_reposted_after_restart(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = root + '/vst.sqlite'
+            position = dict(positionId='12345', positionAmt='0.0126', positionSide='SHORT',
+                            symbol='BTC-USDT', isolated=True, initialMargin='296.0483',
+                            avgPrice='46991.8', leverage=2)
+            contract = dict(symbol='BTC-USDT', position_side='SHORT', margin_type='ISOLATED',
+                            target_quantity='0.0126', target_margin='295.55',
+                            isolated_collateral_adjusted=True, isolated_extra_margin='-0.50')
+            posts = []
+
+            def request(method, endpoint, **params):
+                if method == 'GET':
+                    return [dict(position)]
+                posts.append((endpoint, params))
+                raise BingXAPIError(101253, 'Insufficient adjustable margin')
+
+            def execution():
+                x = BingXDemoExecution('key', 'secret', path, allocation=300, source_client=None,
+                                       source_address='test', trading_enabled=True)
+                x.verify_account_identity = Mock()
+                x.equity = Mock(return_value=D('578.7014'))
+                x._positions = Mock(side_effect=lambda _: [dict(position)])
+                x._request = request
+                return x
+
+            with patch('sys.stdout', new_callable=io.StringIO) as out:
+                execution()._sync_collateral('epoch', contract)
+                execution()._sync_collateral('epoch', contract)
+            self.assertEqual(len(posts), 1)
+            self.assertEqual(json.loads(out.getvalue())['api_code'], 101253)
+            with sqlite3.connect(path) as db:
+                result, = db.execute('SELECT result FROM copy_margin_dispatch').fetchone()
+                self.assertEqual(json.loads(result), {'rejected': True, 'api_code': 101253})
+
+    def test_unclassified_api_error_does_not_clear_non_idempotent_margin_fence(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = root + '/vst.sqlite'
+            x = BingXDemoExecution('key', 'secret', path, allocation=300, source_client=None,
+                                   source_address='test', trading_enabled=True)
+            x.verify_account_identity = Mock()
+            x.equity = Mock(return_value=D('500'))
+            position = dict(positionId='12345', positionAmt='3', positionSide='LONG',
+                            isolated=True, initialMargin='150')
+            x._positions = Mock(return_value=[position])
+            posts = []
+
+            def request(method, endpoint, **params):
+                if method == 'GET':
+                    return [dict(position)]
+                posts.append(params)
+                raise BingXAPIError(109500, 'Internal server error')
+
+            x._request = request
+            contract = dict(symbol='BTC-USDT', position_side='LONG', margin_type='ISOLATED',
+                            target_quantity='3', target_margin='165')
+            with patch('sys.stdout', new_callable=io.StringIO) as out:
+                with self.assertRaises(BingXAPIError):
+                    x._sync_collateral('epoch', contract)
+            self.assertEqual(json.loads(out.getvalue())['copy_status'], 'isolated_collateral_outcome_unknown')
+            with self.assertRaises(ReconciliationRequired):
+                x._sync_collateral('epoch', contract)
+            self.assertEqual(len(posts), 1)
+            with sqlite3.connect(path) as db:
+                self.assertEqual(db.execute('SELECT result FROM copy_margin_dispatch').fetchone(), (None,))
+
     def test_normal_isolated_slippage_never_dispatches_margin_transfer(self):
         # Replay the production BTC base margin at its actual BingX fill.
         with tempfile.TemporaryDirectory() as root:
@@ -124,6 +190,7 @@ class DemoTests(unittest.TestCase):
                 x._sync_collateral('epoch', contract)
             self.assertEqual(posts[0]['amount'], '15.0000')
             self.assertEqual(posts[0]['positionId'], '12345')
+            self.assertNotIn('positionSide', posts[0])
             # The next cycle reads actual margin; it cannot issue another POST.
             x._sync_collateral('epoch', contract)
             self.assertEqual(len(posts), 1)

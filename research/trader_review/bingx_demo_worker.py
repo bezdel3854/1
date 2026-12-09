@@ -12,12 +12,21 @@ import sqlite3
 import time
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 
-from .bingx_execution import EntryUnfilled, HyperliquidBingXCopy, ReconciliationRequired, require_entry_deadline, balance_equity
+from .bingx_execution import BingXAPIError, EntryUnfilled, HyperliquidBingXCopy, ReconciliationRequired, require_entry_deadline, balance_equity
 from .bingx_copy_worker import cycle, cycle_sources
 from .finmonster_feed import Observer
 from .full_copy_contract import CopyBlocked, number
 from .hyperliquid_feed import FillObserver, PublicInfo, ADDRESS
 from .strict_bingx_copy import StrictBingXExecution, source_snapshot
+
+
+# Documented routing, validation and margin precondition refusals. Unknown,
+# busy and transport outcomes remain pending; this endpoint is not idempotent.
+_DEFINITE_MARGIN_REJECTIONS = frozenset({
+    100001, 100004, 100400, 100404, 100412, 100413, 100419, 100421,
+    101206, 101253, 101479, 109400, 109420, 110426,
+})
+_MARGIN_TOLERANCE = Decimal('.01')
 
 
 class BingXDemoExecution(StrictBingXExecution):
@@ -147,11 +156,40 @@ class BingXDemoExecution(StrictBingXExecution):
                     'WHERE result IS NULL').fetchall():
                 position = self._margin_position(symbol, position_id)
                 if position is not None and (
-                        abs(number(position['initialMargin']) - number(target)) > Decimal('.01')
+                        abs(number(position['initialMargin']) - number(target)) > _MARGIN_TOLERANCE
                         or abs(number(position['positionAmt'])) != number(quantity)):
                     raise ReconciliationRequired('Isolated margin transfer unconfirmed; never repeat blindly')
                 db.execute('UPDATE copy_margin_dispatch SET result=? WHERE id=?',
                            (json.dumps({'verified': position, 'flat': position is None}), identity))
+
+    def _record_margin_refusal(self, dispatch, symbol, position_id, quantity, before, target, error):
+        if error.code not in _DEFINITE_MARGIN_REJECTIONS:
+            return False
+        # A structured refusal plus an unchanged readback distinguishes a
+        # rejected request from an uncertain write. A changed position or
+        # collateral still requires the ordinary recovery path.
+        current = self._margin_position(symbol, position_id)
+        if (current is None
+                or abs(number(current['positionAmt'])) != quantity
+                or number(current['initialMargin']) != before):
+            return False
+        with sqlite3.connect(self.journal_path) as db:
+            db.execute('UPDATE copy_margin_dispatch SET result=? WHERE id=? AND result IS NULL',
+                       (json.dumps({'rejected': True, 'api_code': error.code}), dispatch))
+        print(json.dumps({'copy_status': 'isolated_collateral_rejected', 'symbol': symbol,
+                          'dispatch_id': dispatch, 'api_code': error.code,
+                          'before_margin': str(before), 'target_margin': str(target)}), flush=True)
+        return True
+
+    def _same_margin_refusal(self, epoch, position_id, symbol, quantity, before, target):
+        with sqlite3.connect(self.journal_path) as db:
+            last = db.execute(
+                'SELECT before_margin,target_margin,quantity,result FROM copy_margin_dispatch '
+                'WHERE epoch=? AND position_id=? AND symbol=? ORDER BY id DESC LIMIT 1',
+                (epoch, position_id, symbol)).fetchone()
+        return (last is not None and last[3] is not None and json.loads(last[3]).get('rejected') is True
+                and number(last[0]) == before and number(last[2]) == quantity
+                and abs(number(last[1]) - target) <= _MARGIN_TOLERANCE)
 
     def _sync_collateral(self, epoch, contract):
         if contract['margin_type'] != 'ISOLATED':
@@ -161,7 +199,8 @@ class BingXDemoExecution(StrictBingXExecution):
         position = self._margin_position(contract['symbol'])
         if position is None:
             raise ReconciliationRequired('Isolated collateral position disappeared')
-        if (abs(number(position['positionAmt'])) != number(contract['target_quantity'])
+        quantity = abs(number(position['positionAmt']))
+        if (quantity != number(contract['target_quantity'])
                 or position.get('positionSide') not in (contract['position_side'], 'BOTH')):
             raise ReconciliationRequired('Isolated collateral quantity/side differs')
         position_id = str(position.get('positionId', ''))
@@ -181,7 +220,11 @@ class BingXDemoExecution(StrictBingXExecution):
             raise CopyBlocked('invalid_target_isolated_collateral')
         target = target.quantize(Decimal('.0001'), rounding=ROUND_FLOOR)
         delta = target - before
-        if abs(delta) <= Decimal('.01'):
+        if abs(delta) <= _MARGIN_TOLERANCE:
+            return
+        # A definitive refusal is visible as a collateral discrepancy, not
+        # an unknown mutation. Don't repeat it each cycle or after restart.
+        if self._same_margin_refusal(epoch, position_id, contract['symbol'], quantity, before, target):
             return
         if not self.trading_enabled:
             raise CopyBlocked('isolated_margin_mutation_disabled')
@@ -196,11 +239,23 @@ class BingXDemoExecution(StrictBingXExecution):
             dispatch = db.execute('INSERT INTO copy_margin_dispatch '
                 '(epoch,position_id,symbol,before_margin,target_margin,quantity) VALUES (?,?,?,?,?,?)',
                 (epoch, position_id, contract['symbol'], str(before), str(target),
-                 str(abs(number(position['positionAmt']))))).lastrowid
+                 str(quantity))).lastrowid
             db.commit()  # Persist BEFORE a non-idempotent transfer.
-        self._request('POST', 'trade/positionMargin', symbol=contract['symbol'],
-                      positionId=position_id, positionSide=contract['position_side'],
-                      amount=format(abs(delta), 'f'), type=1 if delta > 0 else 2)
+        try:
+            # BingX uses positionId in preference to side. The ID and side
+            # were verified above; omit the optional side to avoid one-way
+            # accounts rejecting LONG/SHORT as an invalid mode argument.
+            self._request('POST', 'trade/positionMargin', symbol=contract['symbol'],
+                          positionId=position_id,
+                          amount=format(abs(delta), 'f'), type=1 if delta > 0 else 2)
+        except BingXAPIError as error:
+            if self._record_margin_refusal(
+                    dispatch, contract['symbol'], position_id, quantity, before, target, error):
+                return
+            print(json.dumps({'copy_status': 'isolated_collateral_outcome_unknown',
+                              'symbol': contract['symbol'], 'dispatch_id': dispatch,
+                              'api_code': error.code}), flush=True)
+            raise
         self._recover_margins()
         print(json.dumps({'copy_status': 'isolated_collateral_verified', 'symbol': contract['symbol'],
                           'dispatch_id': dispatch, 'target_margin': str(target)}), flush=True)

@@ -40,6 +40,7 @@ class ExchangeModel:
         self.uid = '39793606'
         self.drop_margin_once = False
         self.unapplied_margin_once = False
+        self.margin_refusal_code = None
         self.equity = '489.8475'
         self.execution_price = D('100')
 
@@ -140,6 +141,9 @@ class ExchangeModel:
         if path == 'trade/openOrders':
             return dict(orders=[r for r in self.orders.values() if r['status']=='NEW' and (not symbol or r['symbol']==symbol)])
         if path == 'trade/positionMargin':
+            assert p['positionId'] == '12345' and 'positionSide' not in p
+            if self.margin_refusal_code is not None:
+                return {}
             if self.unapplied_margin_once:
                 self.unapplied_margin_once=False
                 return dict(success=False)
@@ -194,7 +198,10 @@ class WorkerHTTPTests(unittest.TestCase):
                         self.connection.shutdown(socket.SHUT_RDWR)
                         self.connection.close()
                         return
-                    response = data if url.path=='/info' else dict(code=0,data=data)
+                    if url.path.endswith('/trade/positionMargin') and model.margin_refusal_code is not None:
+                        response = dict(code=model.margin_refusal_code, msg='Insufficient adjustable margin')
+                    else:
+                        response = data if url.path=='/info' else dict(code=0,data=data)
                     raw = json.dumps(response).encode()
                     self.send_response(200);self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw)
                 except Exception as e:
@@ -495,6 +502,25 @@ class WorkerHTTPTests(unittest.TestCase):
         self.assertEqual(self.model.positions['BTC-USDT'],0)
         self.assertEqual(len([c for c in self.model.calls if c[1].endswith('trade/positionMargin')]),1)
         self.assertEqual(self.observers[0].db.execute('SELECT count(*) FROM copy_margin_dispatch WHERE result IS NULL').fetchone()[0],0)
+
+    def test_definitive_margin_refusal_does_not_block_peer_entry_or_source_exit(self):
+        source = self.model.source(self.addresses[0])
+        source['isolated']['BTC'] = '1500'
+        self.model.margin_refusal_code = 101253
+        self.add('BTC', 'A', '10')
+        self.cycle()
+        self.assertLess(self.model.positions['BTC-USDT'], 0)
+        db = self.observers[0].db
+        self.assertEqual(db.execute('SELECT count(*) FROM copy_margin_dispatch WHERE result IS NULL').fetchone()[0], 0)
+        self.restart()
+        self.add('ETH', 'B', '10', source=1)
+        self.cycle()
+        self.assertGreater(self.model.positions['ETH-USDT'], 0)
+        self.assertLessEqual(sum(D(p['initialMargin']) for p in self.model.position_rows()), 300)
+        self.add('BTC', 'B', '10')
+        self.cycle()
+        self.assertEqual(self.model.positions['BTC-USDT'], 0)
+        self.assertEqual(len([c for c in self.model.calls if c[1].endswith('trade/positionMargin')]), 1)
 
     def test_legacy_uncommitted_entry_with_pending_margin_recovers_then_closes_once(self):
         self.model.source(self.addresses[0])['isolated']['BTC']='1500'
