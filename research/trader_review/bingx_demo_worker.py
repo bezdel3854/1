@@ -194,6 +194,13 @@ class BingXDemoExecution(StrictBingXExecution):
     def _sync_collateral(self, epoch, contract):
         if contract['margin_type'] != 'ISOLATED':
             return
+        if contract.get('isolated_collateral_verified') is False:
+            # Exit synchronization can retain protection on a valid position
+            # while the source's collateral is unverified. It cannot authorize
+            # a margin write or use the legacy fallback amount.
+            print(json.dumps({'copy_status': 'isolated_collateral_unverified',
+                              'symbol': contract['symbol']}), flush=True)
+            return
         self.verify_account_identity()
         self._recover_margins()
         position = self._margin_position(contract['symbol'])

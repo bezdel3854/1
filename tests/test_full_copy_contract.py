@@ -97,6 +97,48 @@ class ContractTests(unittest.TestCase):
                 self.assertEqual(D(contract.target_margin), D('40'))
                 self.assertFalse(contract.isolated_collateral_adjusted)
 
+    def test_public_hyperliquid_short_with_truncated_entry_price(self):
+        # An actual public clearinghouseState observation. The position's
+        # marked notional and rawUsd agree exactly even though entryPx does not
+        # carry enough precision for the previous two-way check.
+        p = self.account['assetPositions'][0]['position']
+        p.update(szi='-10692.4', entryPx='0.10261', marginUsed='116.943411',
+                 positionValue='1090.09018', unrealizedPnl='7.093111',
+                 leverage={'type': 'isolated', 'value': 10, 'rawUsd': '1207.033591'})
+        self.rules.update(price='.10195', minimum_notional='0.1')
+        self.orders = []
+        legacy = dict(target_quantity='20', require_protection=False)
+        with self.assertRaisesRegex(CopyBlocked, 'isolated_collateral'):
+            self.compile(**legacy)
+        c = self.compile(**legacy, allow_isolated_collateral=True)
+        self.assertTrue(c.isolated_collateral_verified)
+        self.assertEqual((c.margin_type, c.position_side, c.leverage), ('ISOLATED', 'SHORT', 10))
+        actual_basis = (D('1090.09018') + D('7.093111'))/10
+        expected = (D('116.943411')-D('7.093111')-actual_basis)*20/D('10692.4')
+        self.assertEqual(D(c.isolated_extra_margin), expected)
+
+    def test_bad_marked_notional_and_pnl_are_not_assumed_safe(self):
+        p = self.account['assetPositions'][0]['position']
+        p.update(szi='10', entryPx='100.0', marginUsed='515',
+                 positionValue='1015', unrealizedPnl='15',
+                 leverage={'type': 'isolated', 'value': 2, 'rawUsd': '-500'})
+        self.assertTrue(self.compile(allow_isolated_collateral=True).isolated_collateral_verified)
+        for key, bad, reason in [
+            ('positionValue', '1015.02', 'mark_balance_mismatch'),
+            ('unrealizedPnl', '25', 'entry_basis_mismatch'),
+            ('positionValue', 'NaN', 'requires_separate_verified_transfer'),
+        ]:
+            with self.subTest(key=key, bad=bad):
+                old = p[key]
+                p[key] = bad
+                with self.assertRaisesRegex(CopyBlocked, 'isolated_collateral_' + reason):
+                    self.compile(allow_isolated_collateral=True)
+                c = self.compile(allow_isolated_collateral=True, for_exit_sync=True)
+                self.assertFalse(c.isolated_collateral_verified)
+                self.assertIsNone(c.isolated_extra_margin)
+                self.assertEqual(len(c.exits), 2)
+                p[key] = old
+
     def test_unknown_isolated_collateral_prevents_entry(self):
         self.account['assetPositions'][0]['position']['leverage']['type'] = 'isolated'
         with self.assertRaisesRegex(CopyBlocked, 'isolated_collateral'):

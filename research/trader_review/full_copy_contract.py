@@ -113,6 +113,7 @@ class CopyContract:
     exits: tuple[ExitOrder, ...]
     isolated_collateral_adjusted: bool = False
     isolated_extra_margin: str | None = None
+    isolated_collateral_verified: bool | None = None
 
     def fingerprint(self):
         payload = asdict(self)
@@ -121,6 +122,7 @@ class CopyContract:
         # Like target_margin, this amount changes when the source adds fills;
         # refreshed allocation checks validate it independently of order shape.
         payload.pop('isolated_extra_margin')
+        payload.pop('isolated_collateral_verified')
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
     def entry_brackets(self, *, require_pair=True):
@@ -135,6 +137,44 @@ class CopyContract:
                                 'workingType': 'MARK_PRICE', 'stopGuaranteed': False}, sort_keys=True)
                 for key, orders in [('stopLoss', stops), ('takeProfit', profits)]
                 for order in orders}
+
+
+def isolated_collateral(position, quantity, source_margin, leverage, *, use_position_value):
+    """Return verified source collateral and its initial-margin basis.
+
+    positionValue already includes the mark price at full notional precision;
+    entryPx is a separately rounded display price. Use the same response for
+    every input. Never loosen the collateral check to absorb price rounding.
+    """
+    entry_price = number(position.get('entryPx'), positive=True)
+    raw = number(position['leverage'].get('rawUsd'))
+    pnl = number(position.get('unrealizedPnl'))
+    displayed_notional = abs(quantity) * entry_price
+    price_unit = Decimal(1).scaleb(entry_price.as_tuple().exponent)
+    price_rounding = abs(quantity) * price_unit
+    sign = 1 if quantity > 0 else -1
+    if use_position_value and 'positionValue' in position:
+        mark_notional = number(position['positionValue'], positive=True)
+        if abs(raw + sign * mark_notional - source_margin) > Decimal('.01'):
+            raise CopyBlocked('isolated_collateral_mark_balance_mismatch')
+        entry_notional = mark_notional - sign * pnl
+        # The display price may be truncated rather than rounded to nearest.
+        # This is only a sanity check; it cannot change the margin identity.
+        if (entry_notional <= 0
+                or abs(entry_notional - displayed_notional) > price_rounding + Decimal('.01')):
+            raise CopyBlocked('isolated_collateral_entry_basis_mismatch')
+        collateral = raw + sign * entry_notional
+        initial_margin = entry_notional / leverage
+        tolerance = Decimal('.01')
+    else:
+        # Keep the existing stricter fallback for responses without marked
+        # notional, and preserve live-mode behavior.
+        initial_margin = displayed_notional / leverage
+        collateral = raw + sign * displayed_notional
+        tolerance = Decimal('.01') + min(price_rounding / 2, initial_margin * Decimal('.0001'))
+    if collateral <= 0 or abs(collateral - (source_margin - pnl)) > tolerance:
+        raise CopyBlocked('isolated_collateral_source_balance_mismatch')
+    return collateral, initial_margin, tolerance
 
 
 def compile_contract(account, orders, coin, target_equity, rules, *, observed_ms,
@@ -172,25 +212,24 @@ def compile_contract(account, orders, coin, target_equity, rules, *, observed_ms
     target_margin = source_margin * ratio
     adjusted = False
     extra_margin = None
+    collateral_status = None
     if margin_type == 'ISOLATED':
-        # Compare collateral before unrealized PnL to the ordinary entry
-        # margin. The entry price published by the source may be rounded.
+        diagnosis = None
         try:
-            entry_price = number(p.get('entryPx'), positive=True)
-            collateral = number(lev.get('rawUsd')) + source_qty * entry_price
-            reported_collateral = source_margin - number(p.get('unrealizedPnl'))
-            initial_margin = abs(source_qty) * entry_price / leverage
-            price_resolution = Decimal(1).scaleb(entry_price.as_tuple().exponent)
-            rounding = abs(source_qty) * price_resolution / 2
-            tolerance = Decimal('.01') + min(rounding, initial_margin * Decimal('.0001'))
-            verified_collateral = (collateral > 0
-                                   and abs(collateral - reported_collateral) <= tolerance)
-            adjusted = (not verified_collateral or abs(collateral - initial_margin) > tolerance)
-        except CopyBlocked:
+            collateral, initial_margin, tolerance = isolated_collateral(
+                p, source_qty, source_margin, leverage, use_position_value=allow_isolated_collateral)
+            verified_collateral = True
+            adjusted = abs(collateral - initial_margin) > tolerance
+        except CopyBlocked as error:
+            diagnosis = str(error)
             adjusted = True
             verified_collateral = False
+        if allow_isolated_collateral:
+            collateral_status = verified_collateral
         if adjusted and not for_exit_sync and not (allow_isolated_collateral and verified_collateral):
-            raise CopyBlocked('isolated_collateral_requires_separate_verified_transfer')
+            raise CopyBlocked(diagnosis if allow_isolated_collateral and diagnosis
+                              and diagnosis.startswith('isolated_collateral_')
+                              else 'isolated_collateral_requires_separate_verified_transfer')
         # BingX establishes initial margin from its own execution price.
         target_margin = qty * price / leverage
         if allow_isolated_collateral and verified_collateral:
@@ -198,7 +237,7 @@ def compile_contract(account, orders, coin, target_equity, rules, *, observed_ms
             # The target's own execution price establishes its base margin.
             extra_margin = str((collateral - initial_margin) * qty / abs(source_qty)
                                if adjusted else Decimal(0))
-            target_margin = qty * price / leverage + number(extra_margin)
+            target_margin += number(extra_margin)
     if target_margin > target_equity and not (for_exit_sync and margin_type == 'ISOLATED'):
         raise CopyBlocked('insufficient_proportional_margin')
     tick = number(rules['price_tick'], positive=True)
@@ -268,7 +307,7 @@ def compile_contract(account, orders, coin, target_equity, rules, *, observed_ms
         raise CopyBlocked('source_has_no_take_profit')
     return CopyContract(coin+'-USDT', 'LONG' if long else 'SHORT', int(leverage), margin_type,
                         str(abs(source_qty)), str(qty), str(source_margin), str(target_margin),
-                        tuple(sorted(exits, key=lambda x: x.source_id)), adjusted, extra_margin)
+                        tuple(sorted(exits, key=lambda x: x.source_id)), adjusted, extra_margin, collateral_status)
 
 
 def verify_target_settings(contract, leverage, margin):

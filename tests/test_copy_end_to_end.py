@@ -45,7 +45,7 @@ class ExchangeModel:
         self.execution_price = D('100')
 
     def source(self, address):
-        return self.wallets.setdefault(address, dict(fills=[], positions={}, exits=[], isolated={}))
+        return self.wallets.setdefault(address, dict(fills=[], positions={}, exits=[], isolated={}, position_overrides={}))
 
     def fill(self, address, coin, side, quantity, *, price='100', oid=None, stamp=None):
         w = self.source(address)
@@ -116,8 +116,10 @@ class ExchangeModel:
                     margin=abs(q)*50
                     if c in w['isolated']:
                         margin=D(w['isolated'][c]);lev=dict(type='isolated',value=1,rawUsd=str(margin-q*100))
-                    positions.append(dict(position=dict(coin=c,szi=str(q),marginUsed=str(margin),
-                        entryPx='100',unrealizedPnl='0',leverage=lev)))
+                    pos=dict(coin=c,szi=str(q),marginUsed=str(margin),
+                        entryPx='100',unrealizedPnl='0',leverage=lev)
+                    pos.update(w['position_overrides'].get(c, {}))
+                    positions.append(dict(position=pos))
                 return dict(marginSummary=dict(accountValue='1000', totalMarginUsed='500'),assetPositions=positions)
             raise AssertionError(body)
         path = path.split('/', 4)[-1]
@@ -455,6 +457,45 @@ class WorkerHTTPTests(unittest.TestCase):
         self.assertEqual(len([o for o in self.entries() if o['symbol']=='BTC-USDT']),1)
         reasons=[r[0] for r in self.observers[1].db.execute('SELECT reason FROM copy_skips')]
         self.assertIn('symbol_reserved_by_another_trader',reasons)
+
+    def test_rounded_source_entry_price_does_not_skip_isolated_short(self):
+        source = self.model.source(self.addresses[0])
+        source['position_overrides']['BTC'] = dict(
+            entryPx='100.0', positionValue='1000', unrealizedPnl='.9',
+            marginUsed='501.35', leverage=dict(type='isolated', value=2, rawUsd='1501.35'))
+        stamp = time.time_ns()//1000000
+        self.add('BTC', 'A', '4', stamp=stamp, oid=91)
+        self.add('BTC', 'A', '6', stamp=stamp, oid=91)
+        self.cycle()
+        self.assertEqual(len(self.entries()), 1)
+        self.assertEqual(D(self.entries()[0]['quantity']), D('2.970'))
+        self.assertEqual(self.entries()[0]['side'], 'SELL')
+        self.assertEqual(self.model.settings['BTC-USDT'], (2, 'ISOLATED'))
+        self.assertEqual(self.observers[0].db.execute('SELECT count(*) FROM copy_skips').fetchone()[0], 0)
+        self.assertFalse(any(m=='POST' and p.endswith('trade/positionMargin') for m,p,_ in self.model.calls))
+        self.restart()
+        self.add('BTC', 'B', '10')
+        self.cycle()
+        self.assertEqual(self.model.positions['BTC-USDT'], 0)
+        self.assertEqual(len(self.entries()), 1)
+
+    def test_unverified_source_collateral_cannot_trigger_a_transfer_on_exit_sync(self):
+        source = self.model.source(self.addresses[0])
+        source['position_overrides']['BTC'] = dict(
+            entryPx='100.0', positionValue='1000', unrealizedPnl='0',
+            marginUsed='500', leverage=dict(type='isolated', value=2, rawUsd='1500'))
+        self.model.execution_price = D('99.9')
+        self.add('BTC', 'A', '10')
+        self.cycle()
+        self.assertEqual(len(self.entries()), 1)
+        source['position_overrides']['BTC']['positionValue'] = '999'
+        self.cycle()
+        self.assertFalse(any(m=='POST' and p.endswith('trade/positionMargin') for m,p,_ in self.model.calls))
+        self.add('XPL', 'B', '1', source=1)
+        self.add('BTC', 'B', '10')
+        self.cycle()
+        self.assertEqual(self.model.positions['BTC-USDT'], 0)
+        self.assertEqual(len(self.entries()), 2)
 
     def test_isolated_extra_collateral_transfer_recovers_after_restart(self):
         self.model.source(self.addresses[0])['isolated']['BTC']='1500'
