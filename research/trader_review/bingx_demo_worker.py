@@ -47,6 +47,11 @@ class BingXDemoExecution(StrictBingXExecution):
             db.execute('CREATE TABLE IF NOT EXISTS copy_margin_dispatch '
                        '(id INTEGER PRIMARY KEY,epoch TEXT,position_id TEXT,symbol TEXT,'
                        'before_margin TEXT,target_margin TEXT,quantity TEXT,result TEXT)')
+            # Keep the existing dispatch schema readable across upgrades.
+            # A definitive response must survive an interrupted verification.
+            db.execute('CREATE TABLE IF NOT EXISTS copy_margin_receipts '
+                       '(dispatch_id INTEGER PRIMARY KEY, requested_ms INTEGER NOT NULL, '
+                       'status TEXT NOT NULL, api_code INTEGER, error_type TEXT)')
 
     @property
     def api_origin(self):
@@ -148,38 +153,45 @@ class BingXDemoExecution(StrictBingXExecution):
             raise ReconciliationRequired('Isolated margin position identity differs')
         return positions[0]
 
+    def _margin_receipt(self, dispatch, status, *, api_code=None, error_type=None):
+        with sqlite3.connect(self.journal_path) as db:
+            db.execute('UPDATE copy_margin_receipts SET status=?, api_code=?, error_type=? '
+                       'WHERE dispatch_id=?', (status, api_code, error_type, dispatch))
+
     def _recover_margins(self):
         # No duplicate margin transfer after timeouts or process restarts.
+        # Missing receipts on pre-upgrade rows are deliberately ambiguous.
         with sqlite3.connect(self.journal_path) as db:
-            for identity, position_id, symbol, target, quantity in db.execute(
-                    'SELECT id,position_id,symbol,target_margin,quantity FROM copy_margin_dispatch '
-                    'WHERE result IS NULL').fetchall():
+            rows = db.execute(
+                'SELECT d.id,d.position_id,d.symbol,d.before_margin,d.target_margin,d.quantity,'
+                'r.status,r.api_code FROM copy_margin_dispatch d '
+                'LEFT JOIN copy_margin_receipts r ON r.dispatch_id=d.id '
+                'WHERE d.result IS NULL').fetchall()
+            for identity, position_id, symbol, before, target, quantity, status, api_code in rows:
                 position = self._margin_position(symbol, position_id)
-                if position is not None and (
-                        abs(number(position['initialMargin']) - number(target)) > _MARGIN_TOLERANCE
-                        or abs(number(position['positionAmt'])) != number(quantity)):
-                    raise ReconciliationRequired('Isolated margin transfer unconfirmed; never repeat blindly')
-                db.execute('UPDATE copy_margin_dispatch SET result=? WHERE id=?',
-                           (json.dumps({'verified': position, 'flat': position is None}), identity))
-
-    def _record_margin_refusal(self, dispatch, symbol, position_id, quantity, before, target, error):
-        if error.code not in _DEFINITE_MARGIN_REJECTIONS:
-            return False
-        # A structured refusal plus an unchanged readback distinguishes a
-        # rejected request from an uncertain write. A changed position or
-        # collateral still requires the ordinary recovery path.
-        current = self._margin_position(symbol, position_id)
-        if (current is None
-                or abs(number(current['positionAmt'])) != quantity
-                or number(current['initialMargin']) != before):
-            return False
-        with sqlite3.connect(self.journal_path) as db:
-            db.execute('UPDATE copy_margin_dispatch SET result=? WHERE id=? AND result IS NULL',
-                       (json.dumps({'rejected': True, 'api_code': error.code}), dispatch))
-        print(json.dumps({'copy_status': 'isolated_collateral_rejected', 'symbol': symbol,
-                          'dispatch_id': dispatch, 'api_code': error.code,
-                          'before_margin': str(before), 'target_margin': str(target)}), flush=True)
-        return True
+                if position is None:
+                    result = {'verified': None, 'flat': True}
+                else:
+                    current = number(position['initialMargin'])
+                    same_quantity = abs(number(position['positionAmt'])) == number(quantity)
+                    if status == 'definitive_refusal':
+                        # An exact, unchanged readback plus the durable
+                        # definitive refusal can unlock safely after a restart.
+                        # A conflicting position cannot inherit that receipt.
+                        if not same_quantity or current != number(before):
+                            raise ReconciliationRequired('Definitive margin refusal conflicts with position readback')
+                        result = {'rejected': True, 'api_code': api_code}
+                    elif same_quantity and abs(current - number(target)) <= _MARGIN_TOLERANCE:
+                        result = {'verified': position, 'flat': False}
+                    else:
+                        raise ReconciliationRequired('Isolated margin transfer unconfirmed; never repeat blindly')
+                db.execute('UPDATE copy_margin_dispatch SET result=? WHERE id=? AND result IS NULL',
+                           (json.dumps(result), identity))
+                db.commit()
+                if result.get('rejected'):
+                    print(json.dumps({'copy_status': 'isolated_collateral_rejected', 'symbol': symbol,
+                                      'dispatch_id': identity, 'api_code': api_code,
+                                      'before_margin': before, 'target_margin': target}), flush=True)
 
     def _same_margin_refusal(self, epoch, position_id, symbol, quantity, before, target):
         with sqlite3.connect(self.journal_path) as db:
@@ -247,6 +259,9 @@ class BingXDemoExecution(StrictBingXExecution):
                 '(epoch,position_id,symbol,before_margin,target_margin,quantity) VALUES (?,?,?,?,?,?)',
                 (epoch, position_id, contract['symbol'], str(before), str(target),
                  str(quantity))).lastrowid
+            db.execute('INSERT INTO copy_margin_receipts '
+                       '(dispatch_id,requested_ms,status) VALUES (?,?,?)',
+                       (dispatch, time.time_ns() // 1_000_000, 'prepared'))
             db.commit()  # Persist BEFORE a non-idempotent transfer.
         try:
             # BingX uses positionId in preference to side. The ID and side
@@ -256,14 +271,38 @@ class BingXDemoExecution(StrictBingXExecution):
                           positionId=position_id,
                           amount=format(abs(delta), 'f'), type=1 if delta > 0 else 2)
         except BingXAPIError as error:
-            if self._record_margin_refusal(
-                    dispatch, contract['symbol'], position_id, quantity, before, target, error):
+            if error.code in _DEFINITE_MARGIN_REJECTIONS:
+                self._margin_receipt(dispatch, 'definitive_refusal', api_code=error.code)
+                try:
+                    self._recover_margins()
+                except (OSError, ValueError, RuntimeError) as read_error:
+                    print(json.dumps({'copy_status': 'isolated_collateral_refusal_readback_pending',
+                                      'symbol': contract['symbol'], 'dispatch_id': dispatch,
+                                      'api_code': error.code, 'error_type': type(read_error).__name__}), flush=True)
+                    raise
                 return
+            self._margin_receipt(dispatch, 'unknown', api_code=error.code,
+                                 error_type=type(error).__name__)
             print(json.dumps({'copy_status': 'isolated_collateral_outcome_unknown',
                               'symbol': contract['symbol'], 'dispatch_id': dispatch,
                               'api_code': error.code}), flush=True)
             raise
-        self._recover_margins()
+        except (OSError, ValueError, RuntimeError) as error:
+            # Do not log raw response or exception details (may contain signed
+            # URLs). A transport or malformed reply is not a rejection.
+            self._margin_receipt(dispatch, 'unknown', error_type=type(error).__name__)
+            print(json.dumps({'copy_status': 'isolated_collateral_outcome_unknown',
+                              'symbol': contract['symbol'], 'dispatch_id': dispatch,
+                              'error_type': type(error).__name__}), flush=True)
+            raise
+        self._margin_receipt(dispatch, 'acknowledged')
+        try:
+            self._recover_margins()
+        except (OSError, ValueError, RuntimeError) as error:
+            print(json.dumps({'copy_status': 'isolated_collateral_ack_readback_pending',
+                              'symbol': contract['symbol'], 'dispatch_id': dispatch,
+                              'error_type': type(error).__name__}), flush=True)
+            raise
         print(json.dumps({'copy_status': 'isolated_collateral_verified', 'symbol': contract['symbol'],
                           'dispatch_id': dispatch, 'target_margin': str(target)}), flush=True)
 

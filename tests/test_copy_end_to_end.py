@@ -41,6 +41,9 @@ class ExchangeModel:
         self.drop_margin_once = False
         self.unapplied_margin_once = False
         self.margin_refusal_code = None
+        self.break_refusal_readback = False
+        self.break_position_read_once = False
+        self.malformed_margin_once = False
         self.equity = '489.8475'
         self.execution_price = D('100')
 
@@ -127,7 +130,11 @@ class ExchangeModel:
         lev, margin = self.settings.get(symbol, (20, 'ISOLATED'))
         if path == 'uid': return dict(uid=self.uid)
         if path == 'user/balance': return [dict(asset='VST', equity=self.equity)]
-        if path == 'user/positions': return [r for r in self.position_rows() if not symbol or r['symbol']==symbol]
+        if path == 'user/positions':
+            if self.break_position_read_once:
+                self.break_position_read_once = False
+                return dict(unexpected=True)
+            return [r for r in self.position_rows() if not symbol or r['symbol']==symbol]
         if path == 'quote/contracts':
             return [dict(symbol=symbol, quantityPrecision=3, pricePrecision=1, tradeMinQuantity='.001', tradeMinUSDT='2')]
         if path == 'quote/price': return dict(symbol=symbol, price='100')
@@ -145,6 +152,10 @@ class ExchangeModel:
         if path == 'trade/positionMargin':
             assert p['positionId'] == '12345' and 'positionSide' not in p
             if self.margin_refusal_code is not None:
+                if self.break_refusal_readback:
+                    self.break_position_read_once = True
+                return {}
+            if self.malformed_margin_once:
                 return {}
             if self.unapplied_margin_once:
                 self.unapplied_margin_once=False
@@ -202,6 +213,9 @@ class WorkerHTTPTests(unittest.TestCase):
                         return
                     if url.path.endswith('/trade/positionMargin') and model.margin_refusal_code is not None:
                         response = dict(code=model.margin_refusal_code, msg='Insufficient adjustable margin')
+                    elif url.path.endswith('/trade/positionMargin') and model.malformed_margin_once:
+                        model.malformed_margin_once = False
+                        response = dict(code=0)
                     else:
                         response = data if url.path=='/info' else dict(code=0,data=data)
                     raw = json.dumps(response).encode()
@@ -560,6 +574,45 @@ class WorkerHTTPTests(unittest.TestCase):
         self.assertLessEqual(sum(D(p['initialMargin']) for p in self.model.position_rows()), 300)
         self.add('BTC', 'B', '10')
         self.cycle()
+        self.assertEqual(self.model.positions['BTC-USDT'], 0)
+        self.assertEqual(len([c for c in self.model.calls if c[1].endswith('trade/positionMargin')]), 1)
+
+    def test_known_margin_refusal_recovers_after_bad_position_read_and_restart(self):
+        self.model.source(self.addresses[0])['isolated']['BTC'] = '1500'
+        self.model.margin_refusal_code = 101253
+        self.model.break_refusal_readback = True
+        self.add('BTC', 'A', '10')
+        self.cycle()
+        db = self.observers[0].db
+        self.assertLess(self.model.positions['BTC-USDT'], 0)
+        self.assertEqual(db.execute('SELECT result FROM copy_margin_dispatch').fetchone(), (None,))
+        self.restart()
+        self.add('ETH', 'B', '10', source=1)
+        self.cycle()
+        self.assertGreater(self.model.positions.get('ETH-USDT', 0), 0)
+        self.assertLessEqual(sum(D(p['initialMargin']) for p in self.model.position_rows()), 300)
+        receipt = db.execute('SELECT status,api_code FROM copy_margin_receipts').fetchone()
+        self.assertEqual(receipt, ('definitive_refusal', 101253))
+        result = db.execute('SELECT result FROM copy_margin_dispatch').fetchone()[0]
+        self.assertEqual(json.loads(result), {'rejected': True, 'api_code': 101253})
+        self.add('BTC', 'B', '10')
+        self.cycle()
+        self.assertEqual(self.model.positions['BTC-USDT'], 0)
+        self.assertEqual(len([c for c in self.model.calls if c[1].endswith('trade/positionMargin')]), 1)
+
+    def test_malformed_margin_reply_stays_pending_and_never_reposts_or_blocks_close(self):
+        self.model.source(self.addresses[0])['isolated']['BTC'] = '1500'
+        self.model.malformed_margin_once = True
+        self.add('BTC', 'A', '10')
+        self.cycle()
+        db = self.observers[0].db
+        self.assertEqual(db.execute('SELECT status,error_type FROM copy_margin_receipts').fetchone(),
+                         ('unknown', 'ValueError'))
+        self.restart()
+        self.cycle()
+        self.assertEqual(db.execute('SELECT result FROM copy_margin_dispatch').fetchone(), (None,))
+        self.add('BTC', 'B', '10')
+        self.cycle(); self.cycle()
         self.assertEqual(self.model.positions['BTC-USDT'], 0)
         self.assertEqual(len([c for c in self.model.calls if c[1].endswith('trade/positionMargin')]), 1)
 
