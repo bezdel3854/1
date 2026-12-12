@@ -60,23 +60,74 @@ def source_only_grew(before, after):
     return True
 
 
-def source_snapshot(client, address, *, allow_entry_growth=False):
-    started = time.time_ns() // 1_000_000
-    def pair(pool):
-        account = pool.submit(client.get, 'clearinghouseState', user=address)
-        orders = pool.submit(client.get, 'frontendOpenOrders', user=address)
+def source_entry_identity(account):
+    # Mark-dependent PnL/margin can move without any position change. The
+    # signed size, entry basis and full leverage (including rawUsd) cannot.
+    return (source_signature(account), sorted(
+        (row['position']['coin'], str(row['position'].get('entryPx')))
+        for row in account.get('assetPositions', [])))
+
+
+def source_snapshot(client, address, *, allow_entry_growth=False,
+                    order_retry_deadline_ms=None, entry_stage=None):
+    def now():
+        return time.time_ns() // 1_000_000
+
+    def pair(pool, timeout=None):
+        opts = {} if timeout is None else {'_timeout': timeout}
+        account = pool.submit(client.get, 'clearinghouseState', user=address, **opts)
+        orders = pool.submit(client.get, 'frontendOpenOrders', user=address, **opts)
         return account.result(), orders.result()
+
+    started = now()
     with ThreadPoolExecutor(max_workers=2) as pool:
         a, orders = pair(pool)
-        verified_started = time.time_ns() // 1_000_000
+        verified_started = now()
         b, second_orders = pair(pool)
-    ended = time.time_ns() // 1_000_000
-    if ended - verified_started > 5000 or ended - started > 15000:
-        raise CopyBlocked('source_snapshot_too_slow')
-    stable = source_signature(a) == source_signature(b)
-    if (not stable and not (allow_entry_growth and source_only_grew(a, b))) or orders != second_orders:
-        raise CopyBlocked('source_changed_during_snapshot')
-    return b, second_orders, verified_started
+        ended = now()
+        if ended - verified_started > 5000 or ended - started > 15000:
+            raise CopyBlocked('source_snapshot_too_slow')
+        stable = source_signature(a) == source_signature(b)
+        if orders == second_orders:
+            if not stable and not (allow_entry_growth and source_only_grew(a, b)):
+                raise CopyBlocked('source_changed_during_snapshot')
+            return b, second_orders, verified_started
+
+        if order_retry_deadline_ms is None:
+            raise CopyBlocked('source_changed_during_snapshot')
+        anchor = source_entry_identity(a)
+        def record_retry(result):
+            # No source address, prices or order contents in diagnostics.
+            print(json.dumps({'copy_status': 'source_entry_snapshot_recheck',
+                'stage': entry_stage, 'result': result}), flush=True)
+
+        if anchor != source_entry_identity(b):
+            record_retry('position_and_orders_changed')
+            raise CopyBlocked('source_changed_during_snapshot')
+        # One read-only retry, bounded by the original snapshot and entry
+        # deadlines. Two completely new pairs must agree; never reuse an old
+        # half-pair, retry a submission, or extend the signal lifetime.
+        retry_until = min(order_retry_deadline_ms, started + 15000, ended + 4000)
+        def remaining():
+            require_entry_deadline(order_retry_deadline_ms)
+            left = retry_until - now()
+            if left <= 0:
+                record_retry('snapshot_timeout')
+                raise CopyBlocked('source_snapshot_too_slow')
+            return left / 1000
+
+        c, third_orders = pair(pool, remaining())
+        if anchor != source_entry_identity(c):
+            record_retry('position_changed')
+            raise CopyBlocked('source_changed_during_snapshot')
+        verified_started = now()
+        d, fourth_orders = pair(pool, remaining())
+        remaining()
+        if anchor != source_entry_identity(d) or third_orders != fourth_orders:
+            record_retry('position_or_orders_still_changed')
+            raise CopyBlocked('source_changed_during_snapshot')
+        record_retry('stable')
+        return d, fourth_orders, verified_started
 
 
 class StrictBingXExecution(BingXExecution):
@@ -85,6 +136,7 @@ class StrictBingXExecution(BingXExecution):
     copy_executed_entries_only = True
     peer_journals = ()
     supports_isolated_collateral = False
+    recheck_entry_order_races = False
     adverse_entry_limit = None
     def __init__(self, *args, source_client, source_address, expected_uid=None,
                  live_allocation=None, use_account_equity=False, adverse_entry_limit=None, **kwargs):
@@ -186,12 +238,13 @@ class StrictBingXExecution(BingXExecution):
                     minimum_quantity=contract['tradeMinQuantity'],
                     minimum_notional=contract['tradeMinUSDT'])
 
-    def _contract(self, symbol, ratio, quantity, *, for_exit_sync=False):
+    def _contract(self, symbol, ratio, quantity, *, for_exit_sync=False, snapshot_options=None):
         # Fetch target rules first so the source snapshot is fresh at compile.
         rules = self._rules(symbol)
         equity = self.contract_capital()
         account, orders, stamp = source_snapshot(self.source_client, self.source_address,
-            allow_entry_growth=not for_exit_sync and self.copy_executed_entries_only)
+            allow_entry_growth=not for_exit_sync and self.copy_executed_entries_only,
+            **(snapshot_options or {}))
         return compile_contract(account, orders, symbol.removesuffix('-USDT'),
                                 equity, rules, observed_ms=stamp,
                                 ratio=ratio, target_quantity=quantity,
@@ -199,6 +252,12 @@ class StrictBingXExecution(BingXExecution):
                                 copy_executed_entries_only=self.copy_executed_entries_only,
                                 for_exit_sync=for_exit_sync,
                                 allow_isolated_collateral=self.supports_isolated_collateral)
+
+    def _entry_contract(self, symbol, ratio, quantity, deadline_ms, *, stage):
+        if self.recheck_entry_order_races and deadline_ms is not None:
+            return self._contract(symbol, ratio, quantity, snapshot_options={
+                'order_retry_deadline_ms': deadline_ms, 'entry_stage': stage})
+        return self._contract(symbol, ratio, quantity)
 
     def contract_capital(self):
         equity = self.equity()
@@ -291,7 +350,7 @@ class StrictBingXExecution(BingXExecution):
         if any(str(o.get('orderID', o.get('orderId'))) not in owned_ids for o in orders):
             raise CopyBlocked('unowned_target_orders_prevent_exclusive_mirroring')
         actual = sum(abs(number(p['positionAmt'])) for p in positions)
-        contract = self._contract(symbol, ratio, actual + quantity)
+        contract = self._entry_contract(symbol, ratio, actual + quantity, deadline_ms, stage='preflight')
         rules = self._rules(symbol)
         source_price = number(event.get('price'), positive=True)
         price_params = self.entry_price_parameters(side, source_price, rules)
@@ -315,7 +374,7 @@ class StrictBingXExecution(BingXExecution):
             self._request('GET', 'trade/marginType', symbol=symbol))
         require_entry_deadline(deadline_ms)
         # Recheck source settings/orders after changing exchange configuration.
-        latest = self._contract(symbol, ratio, actual + quantity)
+        latest = self._entry_contract(symbol, ratio, actual + quantity, deadline_ms, stage='pre_dispatch')
         if latest.fingerprint() != contract.fingerprint():
             # Executed adds may grow the source while target settings are being
             # configured. Keep this fill's immutable target quantity; later

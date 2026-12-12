@@ -33,6 +33,47 @@ class CopyParityTests(unittest.TestCase):
         with self.assertRaisesRegex(CopyBlocked,'source_changed'):
             source_snapshot(Source(True),'test',allow_entry_growth=True)
 
+    def test_order_retry_blocks_position_changes_and_never_extends_source_deadline(self):
+        from unittest.mock import patch
+        from research.trader_review.bingx_execution import EntryExpired
+        from research.trader_review.strict_bingx_copy import source_snapshot
+        from research.trader_review.full_copy_contract import CopyBlocked
+
+        class Source:
+            def __init__(self, *, later_size='-10', expiry=False):
+                self.reads = {'clearinghouseState': 0, 'frontendOpenOrders': 0}
+                self.later_size, self.expiry, self.ms = later_size, expiry, 100000
+
+            def get(self, kind, **opts):
+                self.reads[kind] += 1
+                n = self.reads[kind]
+                if n >= 3:
+                    assert 0 < opts['_timeout'] <= 4
+                if kind == 'clearinghouseState':
+                    size = '-10' if n < 3 else self.later_size
+                    return dict(assetPositions=[dict(position=dict(coin='BTC', szi=size,
+                        entryPx='100', leverage=dict(type='cross', value=2)))])
+                if self.expiry and n == 4:
+                    self.ms = 103000
+                return [] if n == 1 else [dict(oid=1)]
+
+        for size in ('-5', '5', '-11'):
+            with self.subTest(size=size):
+                client = Source(later_size=size)
+                with patch('research.trader_review.strict_bingx_copy.time.time_ns',
+                           lambda: client.ms * 1_000_000):
+                    with self.assertRaisesRegex(CopyBlocked, 'source_changed_during_snapshot'):
+                        source_snapshot(client, 'test', allow_entry_growth=True,
+                            order_retry_deadline_ms=103000, entry_stage='preflight')
+                self.assertEqual(client.reads, {'clearinghouseState': 3, 'frontendOpenOrders': 3})
+        client = Source(expiry=True)
+        with patch('research.trader_review.strict_bingx_copy.time.time_ns',
+                   lambda: client.ms * 1_000_000):
+            with self.assertRaises(EntryExpired):
+                source_snapshot(client, 'test', order_retry_deadline_ms=103000,
+                                entry_stage='preflight')
+        self.assertEqual(client.reads, {'clearinghouseState': 4, 'frontendOpenOrders': 4})
+
     def test_snapshot_growth_exception_never_accepts_reduction_reversal_or_settings_change(self):
         import copy
         from research.trader_review.strict_bingx_copy import source_only_grew

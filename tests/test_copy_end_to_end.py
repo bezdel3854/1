@@ -36,6 +36,7 @@ class ExchangeModel:
         self.zero_next = self.drop_next = False
         self.source_reads = 0
         self.grow_at_read = None
+        self.source_order_reads, self.order_changes = {}, {}
         self.fail_source_once = False
         self.uid = '39793606'
         self.drop_margin_once = False
@@ -107,6 +108,12 @@ class ExchangeModel:
             if body['type'] == 'userFillsByTime':
                 return [f for f in w['fills'] if body['startTime'] <= f['time'] <= body['endTime']]
             if body['type'] == 'frontendOpenOrders':
+                address = body['user']
+                count = self.source_order_reads.get(address, 0) + 1
+                self.source_order_reads[address] = count
+                change = self.order_changes.get((address, count))
+                if change is not None:
+                    w['exits'] = copy.deepcopy(change)
                 return w['exits']
             if body['type'] == 'clearinghouseState':
                 self.source_reads += 1
@@ -298,6 +305,54 @@ class WorkerHTTPTests(unittest.TestCase):
         self.cycle()
         self.assertEqual(len(self.entries()),2)
         self.assertEqual(self.model.positions['BTC-USDT'],D('3.267'))
+
+    def source_short_take(self, price='90'):
+        return dict(oid=100, coin='BTC', side='B', sz='0', isPositionTpsl=True,
+            reduceOnly=True, isTrigger=True, orderType='Take Profit Market',
+            triggerPx=price, limitPx=price, children=[], tif=None)
+
+    def test_take_added_inside_source_snapshot_is_rechecked_before_one_demo_entry(self):
+        address = self.addresses[0]
+        next_read = self.model.source_order_reads.get(address, 0) + 1
+        self.model.order_changes[(address, next_read+1)] = [self.source_short_take()]
+        self.add('BTC', 'A', '10')
+        self.cycle()
+        self.assertEqual(len(self.entries()), 1)
+        self.assertEqual(self.entries()[0]['price'], '99.8')
+        protection = [o for o in self.model.orders.values() if o['status']=='NEW']
+        self.assertEqual(len(protection), 1)
+        take = protection[0]
+        self.assertEqual((take['type'], D(str(take['stopPrice'])), take['reduceOnly']),
+                         ('TAKE_PROFIT_MARKET', D(90), 'true'))
+        self.restart(); self.cycle()
+        self.assertEqual(len(self.entries()), 1)
+        self.model.source(address)['exits'] = []
+        self.add('BTC', 'B', '10'); self.cycle(); self.cycle()
+        self.assertEqual(self.model.positions['BTC-USDT'], 0)
+        self.assertFalse(any(o['status']=='NEW' for o in self.model.orders.values()))
+
+    def test_source_take_that_keeps_changing_is_not_copied(self):
+        address = self.addresses[0]
+        next_read = self.model.source_order_reads.get(address, 0) + 1
+        self.model.order_changes[(address, next_read+1)] = [self.source_short_take()]
+        self.model.order_changes[(address, next_read+3)] = [self.source_short_take('89')]
+        self.add('BTC', 'A', '10')
+        self.cycle(); self.cycle()
+        self.assertEqual(self.entries(), [])
+        self.assertEqual(self.model.source_order_reads[address], next_read+3)
+        self.assertEqual(self.observers[0].db.execute(
+            'SELECT reason FROM copy_skips').fetchall(), [('source_changed_during_snapshot',)])
+
+    def test_new_stable_take_after_target_settings_still_blocks_stale_contract(self):
+        address = self.addresses[0]
+        next_read = self.model.source_order_reads.get(address, 0) + 1
+        self.model.order_changes[(address, next_read+3)] = [self.source_short_take()]
+        self.add('BTC', 'A', '10')
+        self.cycle()
+        self.assertEqual(self.entries(), [])
+        self.assertEqual(self.model.source_order_reads[address], next_read+5)
+        self.assertEqual(self.observers[0].db.execute(
+            'SELECT reason FROM copy_skips').fetchall(), [('source_contract_changed_before_dispatch',)])
 
     def test_fragmented_same_order_out_of_order_trade_ids_produces_one_entry(self):
         stamp=time.time_ns()//1000000

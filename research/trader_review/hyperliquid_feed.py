@@ -12,13 +12,13 @@ ADDRESS = re.compile(r'0x[0-9a-fA-F]{40}')
 READ_TYPES = frozenset(('userFillsByTime', 'clearinghouseState', 'frontendOpenOrders', 'portfolio', 'meta', 'metaAndAssetCtxs', 'userFunding'))
 
 class PublicInfo:
-    def get(self, kind, **params):
+    def get(self, kind, *, _timeout=20, **params):
         if kind not in READ_TYPES:
             raise ValueError('Only public read operations are allowed')
         request = urllib.request.Request('https://api.hyperliquid.xyz/info',
             canonical(dict(type=kind, **params)).encode(),
             {'Content-Type': 'application/json'}, method='POST')
-        with urllib.request.urlopen(request, timeout=20) as response:
+        with urllib.request.urlopen(request, timeout=_timeout) as response:
             return json.load(response)
 
 
