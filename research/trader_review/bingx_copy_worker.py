@@ -20,11 +20,21 @@ class EntryAwaitingMinimum(RuntimeError):
     """An unsent demo fill may collect more executions before its deadline."""
 
 
-def batch_executed_entries(db, rows, *, same_timestamp=False, allow_unclaimed_growth=False):
+def _pure_close_part(event, fill, before, side, quantity):
+    return (event['symbol'] == str(fill.get('coin', '')) + 'USDT'
+            and fill.get('time') == event['updatedAt']
+            and fill.get('side') == ('B' if side > 0 else 'A')
+            and Decimal(str(fill.get('sz', '0'))) == quantity
+            and before * side < 0 and 0 < quantity <= abs(before))
+
+
+def batch_executed_entries(db, rows, *, same_timestamp=False, allow_unclaimed_growth=False,
+                           demo_full_closes=False):
     """Persist contiguous fills of one source order before any exchange write.
 
     A saved batch is immutable across restart, even when more fills arrive.
-    This avoids spending an entire entry deadline on many small executions.
+    Demo also combines a proven full exit split into simultaneous executions
+    of one order, without merging partial exits or crossing into a reversal.
     """
     db.execute('CREATE TABLE IF NOT EXISTS copy_fill_batches '
                '(first_row INTEGER PRIMARY KEY,last_row INTEGER,payload TEXT,raw TEXT)')
@@ -53,22 +63,29 @@ def batch_executed_entries(db, rows, *, same_timestamp=False, allow_unclaimed_gr
         value=quantity*Decimal(str(event['price']))
         side=Decimal(1) if event['side']=='BUY' else Decimal(-1)
         before=Decimal(str(fill.get('startPosition','0')))
-        if before*side<0:before=Decimal(0)
+        opening = event['action'] == 'OPEN'
+        full_close_candidate = (demo_full_closes and event['action'] == 'CLOSE'
+                                and _pure_close_part(event, fill, before, side, quantity))
+        if opening and before*side<0:before=Decimal(0)
         expected=before+side*quantity
-        if event['action']=='OPEN' and fill.get('oid') is not None and event['orderId'] not in plans:
+        if (opening or full_close_candidate) and fill.get('oid') is not None and event['orderId'] not in plans:
             j=i+1
             while j<len(rows):
                 rid,body,source=rows[j]
                 nxt=json.loads(body); nf=json.loads(source) if source else {}
-                if (rid in saved or nxt['action']!='OPEN' or nxt['positionId']!=event['positionId']
-                        or (same_timestamp and nxt['updatedAt'] != event['updatedAt'])
+                if (rid in saved or nxt['action']!=event['action'] or nxt['positionId']!=event['positionId']
+                        or ((same_timestamp or full_close_candidate) and nxt['updatedAt'] != event['updatedAt'])
                         or nxt['side']!=event['side'] or nf.get('oid')!=fill['oid']
                         or nxt['orderId'] in plans
                         or Decimal(str(nf.get('startPosition','NaN')))!=expected):break
-                q=Decimal(str(nxt['quantity']));quantity+=q
+                q=Decimal(str(nxt['quantity']))
+                if full_close_candidate and (nxt['symbol'] != event['symbol']
+                        or not _pure_close_part(nxt, nf, expected, side, q)):
+                    break
+                quantity+=q
                 value+=q*Decimal(str(nxt['price']));expected+=side*q
                 group.append(rows[j]);j+=1
-        if len(group)>1:
+        if len(group)>1 and (opening or expected == 0):
             ids=[json.loads(r[1])['orderId'] for r in group]
             merged={**event,'orderId':'hl-batch:'+hashlib.sha256(json.dumps(ids).encode()).hexdigest(),
                     'quantity':str(quantity),'price':str(value/quantity),
@@ -77,7 +94,7 @@ def batch_executed_entries(db, rows, *, same_timestamp=False, allow_unclaimed_gr
             with db:db.execute('INSERT INTO copy_fill_batches VALUES (?,?,?,?)',(rowid,end,body,raw))
             result.append((end,body,raw));i+=len(group)
         else:
-            result.append(rows[i]);i+=1
+            result.extend(group);i+=len(group)
     return result
 
 
@@ -137,7 +154,8 @@ def cycle(source, copier, execution, *, min_equity=Decimal('100'), allowed_symbo
     else:
         rows = prepared_rows
     if prepared_rows is None and getattr(execution, 'copy_executed_entries_only', False):
-        rows = batch_executed_entries(db, rows, same_timestamp=not demo, allow_unclaimed_growth=demo)
+        rows = batch_executed_entries(db, rows, same_timestamp=not demo,
+                                      allow_unclaimed_growth=demo, demo_full_closes=demo)
     for rowid, payload, raw in rows:
         event = json.loads(payload)
         if db.execute('SELECT 1 FROM copied_signals WHERE id=?', (event['orderId'],)).fetchone():
@@ -237,7 +255,12 @@ def cycle(source, copier, execution, *, min_equity=Decimal('100'), allowed_symbo
                                              (event['orderId'],)).fetchone()
                 execution.set_context(event, abs(before), Decimal(saved_ratio[0]) if saved_ratio else ratio)
             try:
-                copier.apply(event, abs(before), ratio, market)
+                result = copier.apply(event, abs(before), ratio, market)
+                if demo and event['action'] == 'CLOSE' and event.get('sourceFillIds') and result == 0:
+                    print(json.dumps({'copy_status':'demo_full_close_batch_completed',
+                                      'signal_id':event['orderId'], 'symbol':symbol,
+                                      'source_fill_count':len(event['sourceFillIds']),
+                                      'source_ms':event['updatedAt']}), flush=True)
             except CopyBlocked as error:
                 if (demo and event['action'] == 'OPEN'
                         and str(error) == 'proportional_quantity_below_exchange_minimum'
@@ -285,9 +308,9 @@ def cycle_sources(sources, *, min_equity, allowed_symbols):
             # Do not discard reductions already committed by earlier polls.
         rows = pending_rows(copier.db)
         if getattr(execution, 'copy_executed_entries_only', False):
-            rows = batch_executed_entries(copier.db, rows,
-                same_timestamp=getattr(execution, 'environment', 'live') != 'demo',
-                allow_unclaimed_growth=getattr(execution, 'environment', None) == 'demo')
+            demo = getattr(execution, 'environment', None) == 'demo'
+            rows = batch_executed_entries(copier.db, rows, same_timestamp=not demo,
+                                          allow_unclaimed_growth=demo, demo_full_closes=demo)
         for row in rows:
             events.append((json.loads(row[1])['updatedAt'], idx, row))
     def pending_close(db):

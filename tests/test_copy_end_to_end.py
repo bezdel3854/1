@@ -494,6 +494,42 @@ class WorkerHTTPTests(unittest.TestCase):
         self.assertEqual(len(reductions),1)
         self.assertEqual(self.observers[0].db.execute('SELECT count(*) FROM copied_positions').fetchone()[0],0)
 
+    def test_simultaneous_fragments_of_one_full_source_exit_reduce_demo_once(self):
+        source = self.model.source(self.addresses[0])
+        source['exits'] = [dict(oid=100,coin='BTC',side='B',sz='0',isPositionTpsl=True,
+            reduceOnly=True,isTrigger=True,orderType='Take Profit Market',triggerPx='90',
+            limitPx='90',children=[],tif=None)]
+        self.add('BTC','A','10');self.cycle()
+        initial = self.model.positions['BTC-USDT']
+        self.assertLess(initial,0)
+        stamp = time.time_ns()//1000000
+        for _ in range(20):
+            self.add('BTC','B','.5',oid=42,stamp=stamp)
+        source['exits'] = []
+        self.cycle()
+        self.restart();self.cycle();self.cycle()
+        reductions = [o for o in self.model.orders.values()
+                      if o['type']=='MARKET' and o.get('reduceOnly')=='true']
+        self.assertEqual([D(o['quantity']) for o in reductions],[-initial])
+        self.assertEqual(self.model.positions['BTC-USDT'],0)
+        self.assertFalse(any(o['status']=='NEW' for o in self.model.orders.values()))
+
+    def test_fragmented_full_exit_lost_response_recovers_one_order(self):
+        self.add('BTC','A','10');self.cycle()
+        initial = self.model.positions['BTC-USDT']
+        stamp = time.time_ns()//1000000
+        self.add('BTC','B','4',oid=42,stamp=stamp)
+        self.add('BTC','B','6',oid=42,stamp=stamp)
+        self.model.drop_next = True
+        self.cycle()
+        self.assertEqual(self.model.positions['BTC-USDT'],0)
+        self.restart();self.cycle();self.cycle()
+        reductions = [o for o in self.model.orders.values() if o.get('reduceOnly')=='true']
+        self.assertEqual([D(o['quantity']) for o in reductions],[-initial])
+        db = self.observers[0].db
+        self.assertEqual(db.execute('SELECT count(*) FROM copied_positions').fetchone()[0],0)
+        self.assertEqual(db.execute('SELECT count(*) FROM copy_close_attempts WHERE response IS NULL').fetchone()[0],0)
+
     def test_short_attached_protection_amendment_add_and_cleanup(self):
         source=self.model.source(self.addresses[0])
         source['exits']=[dict(oid=100+i,coin='BTC',side='B',sz='0',isPositionTpsl=True,

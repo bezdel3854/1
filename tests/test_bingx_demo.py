@@ -593,5 +593,32 @@ class DemoTests(unittest.TestCase):
             self.assertEqual((first[0], D(json.loads(first[1])['quantity'])), (2, D('.14538')))
             self.assertEqual(later, rows[2])
 
+    def test_only_demo_exact_simultaneous_full_closes_are_grouped(self):
+        def part(i, before, qty, *, stamp=1000, oid=42, raw_qty=None, epoch='btc'):
+            event = dict(orderId='fill'+str(i),positionId=epoch,symbol='BTCUSDT',side='BUY',
+                         action='CLOSE',quantity=qty,price='47850',updatedAt=stamp)
+            fill = dict(oid=oid,startPosition=before,coin='BTC',side='B',sz=raw_qty or qty,time=stamp)
+            return i,json.dumps(event),json.dumps(fill)
+        first = part(1,'-5','2')
+        last = part(2,'-3','3')
+        rows = [first,last]
+        with sqlite3.connect(':memory:') as db:
+            db.execute('create table copy_plans(id text)')
+            self.assertEqual(batch_executed_entries(db,rows),rows)
+            for other in (part(2,'-3','1'),             # still open
+                          part(2,'-3','3',stamp=1001),  # different time
+                          part(2,'-3','3',oid=43),      # different order
+                          part(2,'-2','2'),             # discontinuous chain
+                          part(2,'-3','3',raw_qty='4'), # reversal
+                          part(2,'-3','3',epoch='other')):
+                self.assertEqual(batch_executed_entries(db,[first,other],demo_full_closes=True),
+                                 [first,other])
+            db.execute('insert into copy_plans values (?)',('fill2',));db.commit()
+            self.assertEqual(batch_executed_entries(db,rows,demo_full_closes=True),rows)
+            db.execute('delete from copy_plans');db.commit()
+            (merged,) = batch_executed_entries(db,rows,demo_full_closes=True)
+            self.assertEqual((merged[0],json.loads(merged[1])['quantity']), (2,'5'))
+            self.assertEqual(batch_executed_entries(db,rows,demo_full_closes=True),[merged])
+
 
 if __name__=='__main__':unittest.main()
