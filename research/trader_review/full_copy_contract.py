@@ -180,7 +180,7 @@ def isolated_collateral(position, quantity, source_margin, leverage, *, use_posi
 def compile_contract(account, orders, coin, target_equity, rules, *, observed_ms,
                      now_ms=None, ratio=None, target_quantity=None, require_protection=True,
                      copy_executed_entries_only=False, for_exit_sync=False,
-                     allow_isolated_collateral=False):
+                     allow_isolated_collateral=False, isolated_accounting=None):
     now_ms = time.time_ns() // 1_000_000 if now_ms is None else now_ms
     if not isinstance(observed_ms, int) or not 0 <= now_ms - observed_ms <= 5000:
         raise CopyBlocked('stale_or_future_source_snapshot')
@@ -219,7 +219,12 @@ def compile_contract(account, orders, coin, target_equity, rules, *, observed_ms
             collateral, initial_margin, tolerance = isolated_collateral(
                 p, source_qty, source_margin, leverage, use_position_value=allow_isolated_collateral)
             verified_collateral = True
-            adjusted = abs(collateral - initial_margin) > tolerance
+            extra_collateral = collateral - initial_margin
+            if isolated_accounting is not None and allow_isolated_collateral:
+                mechanical = isolated_accounting(p, source_qty, initial_margin * leverage)
+                if mechanical is not None:
+                    extra_collateral -= mechanical
+            adjusted = abs(extra_collateral) > tolerance
         except CopyBlocked as error:
             diagnosis = str(error)
             adjusted = True
@@ -235,7 +240,7 @@ def compile_contract(account, orders, coin, target_equity, rules, *, observed_ms
         if allow_isolated_collateral and verified_collateral:
             # Transfer only the source's deliberate collateral adjustment.
             # The target's own execution price establishes its base margin.
-            extra_margin = str((collateral - initial_margin) * qty / abs(source_qty)
+            extra_margin = str(extra_collateral * qty / abs(source_qty)
                                if adjusted else Decimal(0))
             target_margin += number(extra_margin)
     if target_margin > target_equity and not (for_exit_sync and margin_type == 'ISOLATED'):

@@ -16,7 +16,7 @@ from .bingx_execution import BingXAPIError, EntryUnfilled, HyperliquidBingXCopy,
 from .bingx_copy_worker import cycle, cycle_sources
 from .finmonster_feed import Observer
 from .full_copy_contract import CopyBlocked, number
-from .hyperliquid_feed import FillObserver, PublicInfo, ADDRESS
+from .hyperliquid_feed import FillObserver, PublicInfo, ADDRESS, ordered_fills
 from .strict_bingx_copy import StrictBingXExecution, source_snapshot
 
 
@@ -97,6 +97,67 @@ class BingXDemoExecution(StrictBingXExecution):
         if available <= 0:
             raise CopyBlocked('aggregate_demo_margin_exceeds_300_allocation')
         return available * Decimal('.99') / denominator
+
+    def isolated_accounting(self, position, signed_quantity, entry_notional):
+        # A plain isolated opening deducts source execution fees from its
+        # collateral, and Hyperliquid then credits/debits funding in place.
+        # Neither is a trader-initiated transfer; BingX books both on its own.
+        # Only normalize a complete, unchanged single-order opening from flat.
+        # Multi-order adds, partial closes, flips, and incomplete evidence have
+        # their previous handling; never infer fees from a rounded entry price.
+        try:
+            coin = position['coin']
+            with sqlite3.connect(self.journal_path) as db:
+                db.execute('BEGIN')
+                if not all(db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+                        ).fetchone() for name in ('hl_fills', 'meta')):
+                    return None
+                meta = dict(db.execute("SELECT key,value FROM meta WHERE key IN ('hl_cursor','hl_address')"))
+                if meta.get('hl_address') != self.source_address or 'hl_cursor' not in meta:
+                    return None
+                cursor = json.loads(meta['hl_cursor'])
+                if number(cursor['exact_positions'].get(coin)) != signed_quantity:
+                    return None
+                epoch_id = cursor['epochs'][coin]
+                if not isinstance(epoch_id, str):
+                    return None
+                epoch = epoch_id.split(':')
+                if len(epoch) != 5 or epoch[0:2] != ['hl', coin] or epoch[4] != 'position':
+                    return None
+                start = int(epoch[2])
+                rows = db.execute('SELECT payload FROM hl_fills WHERE time>=? AND id LIKE ? LIMIT 201',
+                                  (start, coin+':%')).fetchall()
+            if len(rows) > 200:
+                return None
+            fills = ordered_fills([json.loads(payload) for payload, in rows])
+            if not fills or str(fills[0]['tid']) != epoch[3] or not str(fills[0]['oid']).isdigit():
+                return None
+            expected, notional, fees = Decimal(0), Decimal(0), Decimal(0)
+            side, direction, sign = ('B', 'Open Long', 1) if signed_quantity > 0 else ('A', 'Open Short', -1)
+            for fill in fills:
+                if (fill['time'] != start or fill['oid'] != fills[0]['oid']
+                        or fill['coin'] != coin or fill['side'] != side or fill['dir'] != direction
+                        or fill['feeToken'] != 'USDC' or number(fill['closedPnl']) != 0
+                        or number(fill['startPosition']) != expected):
+                    return None
+                quantity = number(fill['sz'], positive=True)
+                fee = number(fill['fee'])
+                if fee < 0:
+                    return None
+                expected += sign * quantity
+                notional += quantity * number(fill['px'], positive=True)
+                fees += fee
+            if expected != signed_quantity or notional != entry_notional:
+                return None
+            # Hyperliquid positive cumFunding means paid; credit is negative.
+            funding = position['cumFunding']
+            since_open = number(funding['sinceOpen'])
+            if since_open != number(funding['sinceChange']):
+                return None
+            return -fees - since_open
+        except (KeyError, TypeError, ValueError, sqlite3.Error):
+            return None
 
     def opening_parameters(self, signal_id, symbol, side, quantity, deadline_ms):
         if self.has_submission(signal_id):

@@ -137,6 +137,7 @@ class StrictBingXExecution(BingXExecution):
     peer_journals = ()
     supports_isolated_collateral = False
     recheck_entry_order_races = False
+    isolated_accounting = None
     adverse_entry_limit = None
     def __init__(self, *args, source_client, source_address, expected_uid=None,
                  live_allocation=None, use_account_equity=False, adverse_entry_limit=None, **kwargs):
@@ -251,7 +252,8 @@ class StrictBingXExecution(BingXExecution):
                                 require_protection=self.required_source_protection,
                                 copy_executed_entries_only=self.copy_executed_entries_only,
                                 for_exit_sync=for_exit_sync,
-                                allow_isolated_collateral=self.supports_isolated_collateral)
+                                allow_isolated_collateral=self.supports_isolated_collateral,
+                                isolated_accounting=self.isolated_accounting)
 
     def _entry_contract(self, symbol, ratio, quantity, deadline_ms, *, stage):
         if self.recheck_entry_order_races and deadline_ms is not None:

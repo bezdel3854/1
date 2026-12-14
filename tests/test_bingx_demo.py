@@ -21,6 +21,77 @@ from research.trader_review.bingx_copy_worker import batch_executed_entries
 
 
 class DemoTests(unittest.TestCase):
+    def test_source_fill_fees_and_funding_are_not_margin_transfers(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = root + '/vst.sqlite'
+            address = '0x' + '1' * 40
+            x = BingXDemoExecution('demo', 'secret', path, allocation=300, source_client=None,
+                                   source_address=address, trading_enabled=True)
+            stamp = 1797253368182
+            with sqlite3.connect(path) as journal:
+                journal.execute('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)')
+                journal.execute('CREATE TABLE hl_fills (id TEXT PRIMARY KEY, time INTEGER, payload TEXT)')
+                journal.executemany('INSERT INTO meta VALUES (?,?)', [
+                    ('hl_address', address),
+                    ('hl_cursor', json.dumps(dict(exact_positions={'BTC': '-5'},
+                                                 epochs={'BTC': f'hl:BTC:{stamp}:999:position'}))),
+                ])
+                # Trade IDs need not be chronological; require the full size chain.
+                for tid, before, size, fee in [(999,'0','2','37.4008'), (111,'-2','3','56.101198')]:
+                    fill = dict(coin='BTC', time=stamp, tid=tid, oid=634298607245,
+                                side='A', dir='Open Short', startPosition=before,
+                                sz=size, px='46751', fee=fee, feeToken='USDC', closedPnl='0')
+                    journal.execute('INSERT INTO hl_fills VALUES (?,?,?)',
+                                    (f'BTC:{stamp}:{tid}', stamp, json.dumps(fill)))
+
+            # The first refusal precisely matched the source's opening fee.
+            # At 15:00 UTC the second funding credit took the difference past
+            # BingX VST's 0.01 tolerance. No source size/entry change occurred.
+            base_raw = D('350632.5')
+            p = dict(coin='BTC', szi='-5', entryPx='46751', positionValue='235305',
+                     unrealizedPnl='-1550')
+            account = dict(assetPositions=[dict(position=p)],
+                           marginSummary=dict(accountValue='115000'))
+            rules = dict(price='46723', price_tick='0.1', quantity_step='.0001',
+                         minimum_quantity='.0001', minimum_notional='2')
+            target = dict(positionId='12345', positionAmt='-0.0127', positionSide='SHORT',
+                          symbol='BTC-USDT', isolated=True, initialMargin='296.6911',
+                          avgPrice='46723', leverage=2)
+            x._rules = Mock(return_value=rules)
+            x.contract_capital = Mock(return_value=D('300'))
+            x.verify_account_identity = Mock()
+            x._positions = Mock(return_value=[target])
+            x._request = Mock(side_effect=AssertionError('No margin write should be dispatched'))
+
+            def update(funding, deliberate='0'):
+                raw = base_raw - D('93.501998') - D(funding) + D(deliberate)
+                p.update(leverage=dict(type='isolated', value=2, rawUsd=str(raw)),
+                         cumFunding=dict(sinceOpen=funding, sinceChange=funding),
+                         marginUsed=str(raw-D(p['positionValue'])))
+                with patch('research.trader_review.strict_bingx_copy.source_snapshot',
+                           return_value=(account, [], time.time_ns() // 1_000_000)):
+                    return x._contract('BTC-USDT', D('.00254'), D('.0127'), for_exit_sync=True)
+
+            for funding, legacy_target in [('0', '296.4535'), ('-5.846748', '296.4684'),
+                                           ('-7.915342', '296.4736'), ('1.25', '296.4503')]:
+                contract = update(funding)
+                legacy = compile_contract(account, [], 'BTC', D('300'), rules,
+                    observed_ms=time.time_ns() // 1_000_000, now_ms=time.time_ns() // 1_000_000,
+                    ratio=D('.00254'), target_quantity=D('.0127'), require_protection=False,
+                    for_exit_sync=True, allow_isolated_collateral=True)
+                self.assertEqual(D(legacy.target_margin).quantize(D('.0001'), rounding='ROUND_FLOOR'),
+                                 D(legacy_target))
+                self.assertFalse(contract.isolated_collateral_adjusted)
+                self.assertEqual(D(contract.isolated_extra_margin), 0)
+                x._sync_collateral('position', asdict(contract))
+            x._request.assert_not_called()
+            self.assertEqual(D(update('-7.915342', '80').isolated_extra_margin), D('.2032'))
+            self.assertEqual(D(update('-7.915342', '-80').isolated_extra_margin), D('-.2032'))
+            with sqlite3.connect(path) as journal:
+                journal.execute('DELETE FROM hl_fills WHERE id=?', (f'BTC:{stamp}:111',))
+                self.assertEqual(journal.execute('SELECT count(*) FROM copy_margin_dispatch').fetchone()[0], 0)
+            self.assertTrue(update('-7.915342').isolated_collateral_adjusted)
+
     def test_definitive_margin_refusal_is_not_pending_or_reposted_after_restart(self):
         with tempfile.TemporaryDirectory() as root:
             path = root + '/vst.sqlite'
