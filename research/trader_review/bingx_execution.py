@@ -191,20 +191,41 @@ class BingXExecution:
             headers={"X-BX-APIKEY": self.api_key, "X-SOURCE-KEY": "BX-AI-SKILL"},
             method=method,
         )
+        # These labels are fixed strings, never the body, URL, headers, or
+        # exception text. Observability only; writes still fail closed.
+        def report_margin_reply(kind):
+            if self.environment == 'demo' and method == 'POST' and path == 'trade/positionMargin':
+                print(json.dumps({'copy_status': 'demo_margin_reply_unreadable',
+                                  'reply_issue': kind}), flush=True)
+
         try:
             require_entry_deadline(_deadline_ms)
             with urlopen(request, timeout=10) as response:
-                result = json.load(response)
+                try:
+                    result = json.load(response)
+                except (ValueError, TypeError):
+                    report_margin_reply('invalid_json')
+                    raise
         except HTTPError as error:
             # BingX may return its structured rejection with HTTP 400.
             try:
                 result = json.load(error)
             except (ValueError, TypeError):
+                report_margin_reply('http_error_invalid_json')
                 raise RuntimeError(f"BingX HTTP {error.code}; response unavailable") from None
-        if (not isinstance(result, dict) or type(result.get('code')) is not int
-                or (result['code'] == 0 and 'data' not in result)):
+        issue = None
+        if not isinstance(result, dict):
+            issue = 'not_an_object'
+        elif 'code' not in result:
+            issue = 'code_missing'
+        elif type(result['code']) is not int:
+            issue = 'code_not_integer'
+        elif result['code'] == 0 and 'data' not in result:
+            issue = 'success_data_missing'
+        if issue is not None:
             # A malformed response to a write is an UNKNOWN outcome. Keep
             # its durable claim and let the worker reconcile, never repost.
+            report_margin_reply(issue)
             raise ValueError('Malformed BingX API response')
         if result["code"] != 0:
             message = str(result.get("msg", "No API error description"))

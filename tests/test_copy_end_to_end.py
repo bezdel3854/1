@@ -721,7 +721,16 @@ class WorkerHTTPTests(unittest.TestCase):
         self.model.source(self.addresses[0])['isolated']['BTC'] = '1500'
         self.model.malformed_margin_once = True
         self.add('BTC', 'A', '10')
-        self.cycle()
+        from contextlib import redirect_stdout
+        from io import StringIO
+        capture = StringIO()
+        with redirect_stdout(capture):
+            self.cycle()
+        rows = [json.loads(line) for line in capture.getvalue().splitlines()]
+        self.assertIn({'copy_status': 'demo_margin_reply_unreadable',
+                       'reply_issue': 'success_data_missing'}, rows)
+        unknown = next(row for row in rows if row['copy_status'] == 'isolated_collateral_outcome_unknown')
+        self.assertEqual((unknown['before_margin'], unknown['target_margin']), ('198.000', '297.0000'))
         db = self.observers[0].db
         self.assertEqual(db.execute('SELECT status,error_type FROM copy_margin_receipts').fetchone(),
                          ('unknown', 'ValueError'))

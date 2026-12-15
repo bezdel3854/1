@@ -348,6 +348,7 @@ class BingXDemoExecution(StrictBingXExecution):
                                  error_type=type(error).__name__)
             print(json.dumps({'copy_status': 'isolated_collateral_outcome_unknown',
                               'symbol': contract['symbol'], 'dispatch_id': dispatch,
+                              'before_margin': str(before), 'target_margin': str(target),
                               'api_code': error.code}), flush=True)
             raise
         except (OSError, ValueError, RuntimeError) as error:
@@ -356,6 +357,7 @@ class BingXDemoExecution(StrictBingXExecution):
             self._margin_receipt(dispatch, 'unknown', error_type=type(error).__name__)
             print(json.dumps({'copy_status': 'isolated_collateral_outcome_unknown',
                               'symbol': contract['symbol'], 'dispatch_id': dispatch,
+                              'before_margin': str(before), 'target_margin': str(target),
                               'error_type': type(error).__name__}), flush=True)
             raise
         self._margin_receipt(dispatch, 'acknowledged')
