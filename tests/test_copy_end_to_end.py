@@ -343,14 +343,40 @@ class WorkerHTTPTests(unittest.TestCase):
         self.assertEqual(self.observers[0].db.execute(
             'SELECT reason FROM copy_skips').fetchall(), [('source_changed_during_snapshot',)])
 
-    def test_new_stable_take_after_target_settings_still_blocks_stale_contract(self):
+    def test_new_stable_take_after_target_settings_rebuilds_entry_only_once(self):
         address = self.addresses[0]
         next_read = self.model.source_order_reads.get(address, 0) + 1
         self.model.order_changes[(address, next_read+3)] = [self.source_short_take()]
         self.add('BTC', 'A', '10')
         self.cycle()
+        self.assertEqual(len(self.entries()), 1)
+        self.assertEqual((self.entries()[0]['price'], self.entries()[0]['timeInForce']), ('99.8', 'FOK'))
+        protection = [o for o in self.model.orders.values() if o['status'] == 'NEW']
+        self.assertEqual([(o['type'], D(str(o['stopPrice'])), o['reduceOnly']) for o in protection],
+                         [('TAKE_PROFIT_MARKET', D(90), 'true')])
+        self.assertEqual(self.observers[0].db.execute('SELECT reason FROM copy_skips').fetchall(), [])
+        self.restart(); self.cycle()
+        self.assertEqual(len(self.entries()), 1)
+
+    def test_new_take_changing_again_during_final_refresh_still_blocks_entry(self):
+        address = self.addresses[0]
+        next_read = self.model.source_order_reads.get(address, 0) + 1
+        self.model.order_changes[(address, next_read+3)] = [self.source_short_take()]
+        self.model.order_changes[(address, next_read+6)] = [self.source_short_take('89')]
+        self.add('BTC', 'A', '10')
+        self.cycle()
         self.assertEqual(self.entries(), [])
-        self.assertEqual(self.model.source_order_reads[address], next_read+5)
+        self.assertEqual(self.observers[0].db.execute(
+            'SELECT reason FROM copy_skips').fetchall(), [('source_contract_changed_before_dispatch',)])
+
+    def test_existing_take_amended_after_target_settings_still_blocks_entry(self):
+        address = self.addresses[0]
+        self.model.source(address)['exits'] = [self.source_short_take()]
+        next_read = self.model.source_order_reads.get(address, 0) + 1
+        self.model.order_changes[(address, next_read+3)] = [self.source_short_take('89')]
+        self.add('BTC', 'A', '10')
+        self.cycle()
+        self.assertEqual(self.entries(), [])
         self.assertEqual(self.observers[0].db.execute(
             'SELECT reason FROM copy_skips').fetchall(), [('source_contract_changed_before_dispatch',)])
 

@@ -137,6 +137,7 @@ class StrictBingXExecution(BingXExecution):
     peer_journals = ()
     supports_isolated_collateral = False
     recheck_entry_order_races = False
+    refresh_new_entry_take_profit = False
     isolated_accounting = None
     adverse_entry_limit = None
     def __init__(self, *args, source_client, source_address, expected_uid=None,
@@ -377,18 +378,39 @@ class StrictBingXExecution(BingXExecution):
         require_entry_deadline(deadline_ms)
         # Recheck source settings/orders after changing exchange configuration.
         latest = self._entry_contract(symbol, ratio, actual + quantity, deadline_ms, stage='pre_dispatch')
+        protection_refreshed = False
         if latest.fingerprint() != contract.fingerprint():
-            # Executed adds may grow the source while target settings are being
-            # configured. Keep this fill's immutable target quantity; later
-            # fills remain separate journaled signals. Never accept a reduction,
-            # reversal, settings change or amended protection through this path.
-            unchanged = replace(latest, source_quantity=contract.source_quantity)
-            if (number(latest.source_quantity, positive=True)
-                    < number(contract.source_quantity, positive=True)
-                    or unchanged.fingerprint() != contract.fingerprint()):
-                raise CopyBlocked('source_contract_changed_before_dispatch')
+            old_exits = set(contract.exits)
+            added = tuple(order for order in latest.exits if order not in old_exits)
+            if (self.refresh_new_entry_take_profit and self.environment == 'demo'
+                    and deadline_ms is not None and not before and not actual
+                    and replace(latest, exits=contract.exits).fingerprint() == contract.fingerprint()
+                    and len(latest.exits) == len(contract.exits) + 1
+                    and old_exits.issubset(latest.exits)
+                    and not any(order.kind.startswith('TAKE_PROFIT') for order in contract.exits)
+                    and len(added) == 1 and added[0].kind == 'TAKE_PROFIT_MARKET'
+                    and added[0].full_position):
+                # Demo only: for a first, whole-position TP appearing after
+                # preflight, rebuild once under the original signal deadline.
+                # A further change, even to another valid TP, aborts the entry.
+                confirmed = self._entry_contract(
+                    symbol, ratio, actual + quantity, deadline_ms, stage='pre_dispatch_refresh')
+                if confirmed.fingerprint() != latest.fingerprint():
+                    raise CopyBlocked('source_contract_changed_before_dispatch')
+                latest = confirmed
+                brackets = self.entry_brackets(latest)
+                protection_refreshed = True
+            else:
+                # The existing growth path cannot accept reductions, reversals,
+                # changed settings or amended protection.
+                unchanged = replace(latest, source_quantity=contract.source_quantity)
+                if (number(latest.source_quantity, positive=True)
+                        < number(contract.source_quantity, positive=True)
+                        or unchanged.fingerprint() != contract.fingerprint()):
+                    raise CopyBlocked('source_contract_changed_before_dispatch')
             self.verify_refreshed_entry_budget(latest, quantity, max(
                 source_price, number(rules['price'], positive=True)))
+            require_entry_deadline(deadline_ms)
             contract = latest
         if self.account_stream is not None:
             self.account_stream.require_ready()
@@ -402,6 +424,9 @@ class StrictBingXExecution(BingXExecution):
                        (signal_id, epoch, symbol, str(quantity),
                         json.dumps([str(o.get('orderID', o.get('orderId'))) for o in orders]),
                         json.dumps(recorded_contract, sort_keys=True)))
+        if protection_refreshed:
+            print(json.dumps({'copy_status': 'demo_entry_protection_refreshed',
+                              'symbol': symbol, 'signal_id': signal_id}), flush=True)
         return {**brackets, **price_params}
 
     def submit(self, signal_id, symbol, side, quantity, *, reduce_only=False, deadline_ms=None):

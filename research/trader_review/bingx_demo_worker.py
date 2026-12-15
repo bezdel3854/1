@@ -35,6 +35,7 @@ class BingXDemoExecution(StrictBingXExecution):
     adverse_entry_limit = Decimal('.002')
     supports_isolated_collateral = True
     recheck_entry_order_races = True
+    refresh_new_entry_take_profit = True
 
     def __init__(self, *args, allocation, **kwargs):
         if kwargs.pop('environment', 'demo') != 'demo':
