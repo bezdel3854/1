@@ -191,10 +191,14 @@ class BingXExecution:
             headers={"X-BX-APIKEY": self.api_key, "X-SOURCE-KEY": "BX-AI-SKILL"},
             method=method,
         )
-        # These labels are fixed strings, never the body, URL, headers, or
-        # exception text. Observability only; writes still fail closed.
+        # This demo endpoint has no useful success payload. Its ACK is not
+        # proof of application; the worker independently verifies readback.
+        demo_margin_write = (self.environment == 'demo' and method == 'POST'
+                             and path == 'trade/positionMargin')
+        http_success = False
+
         def report_margin_reply(kind):
-            if self.environment == 'demo' and method == 'POST' and path == 'trade/positionMargin':
+            if demo_margin_write:
                 print(json.dumps({'copy_status': 'demo_margin_reply_unreadable',
                                   'reply_issue': kind}), flush=True)
 
@@ -203,6 +207,7 @@ class BingXExecution:
             with urlopen(request, timeout=10) as response:
                 try:
                     result = json.load(response)
+                    http_success = demo_margin_write and 200 <= response.status < 300
                 except (ValueError, TypeError):
                     report_margin_reply('invalid_json')
                     raise
@@ -222,6 +227,9 @@ class BingXExecution:
             issue = 'code_not_integer'
         elif result['code'] == 0 and 'data' not in result:
             issue = 'success_data_missing'
+        if issue == 'success_data_missing' and demo_margin_write and http_success:
+            print(json.dumps({'copy_status': 'demo_margin_empty_ack'}), flush=True)
+            return {}
         if issue is not None:
             # A malformed response to a write is an UNKNOWN outcome. Keep
             # its durable claim and let the worker reconcile, never repost.

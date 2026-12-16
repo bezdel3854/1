@@ -44,7 +44,8 @@ class ExchangeModel:
         self.margin_refusal_code = None
         self.break_refusal_readback = False
         self.break_position_read_once = False
-        self.malformed_margin_once = False
+        self.empty_margin_ack_once = False
+        self.apply_empty_margin_ack = False
         self.equity = '489.8475'
         self.execution_price = D('100')
 
@@ -162,7 +163,7 @@ class ExchangeModel:
                 if self.break_refusal_readback:
                     self.break_position_read_once = True
                 return {}
-            if self.malformed_margin_once:
+            if self.empty_margin_ack_once and not self.apply_empty_margin_ack:
                 return {}
             if self.unapplied_margin_once:
                 self.unapplied_margin_once=False
@@ -220,8 +221,8 @@ class WorkerHTTPTests(unittest.TestCase):
                         return
                     if url.path.endswith('/trade/positionMargin') and model.margin_refusal_code is not None:
                         response = dict(code=model.margin_refusal_code, msg='Insufficient adjustable margin')
-                    elif url.path.endswith('/trade/positionMargin') and model.malformed_margin_once:
-                        model.malformed_margin_once = False
+                    elif url.path.endswith('/trade/positionMargin') and model.empty_margin_ack_once:
+                        model.empty_margin_ack_once = False
                         response = dict(code=0)
                     else:
                         response = data if url.path=='/info' else dict(code=0,data=data)
@@ -717,9 +718,9 @@ class WorkerHTTPTests(unittest.TestCase):
         self.assertEqual(self.model.positions['BTC-USDT'], 0)
         self.assertEqual(len([c for c in self.model.calls if c[1].endswith('trade/positionMargin')]), 1)
 
-    def test_malformed_margin_reply_stays_pending_and_never_reposts_or_blocks_close(self):
+    def test_empty_margin_ack_stays_pending_when_readback_does_not_match(self):
         self.model.source(self.addresses[0])['isolated']['BTC'] = '1500'
-        self.model.malformed_margin_once = True
+        self.model.empty_margin_ack_once = True
         self.add('BTC', 'A', '10')
         from contextlib import redirect_stdout
         from io import StringIO
@@ -727,19 +728,33 @@ class WorkerHTTPTests(unittest.TestCase):
         with redirect_stdout(capture):
             self.cycle()
         rows = [json.loads(line) for line in capture.getvalue().splitlines()]
-        self.assertIn({'copy_status': 'demo_margin_reply_unreadable',
-                       'reply_issue': 'success_data_missing'}, rows)
-        unknown = next(row for row in rows if row['copy_status'] == 'isolated_collateral_outcome_unknown')
-        self.assertEqual((unknown['before_margin'], unknown['target_margin']), ('198.000', '297.0000'))
+        self.assertIn({'copy_status': 'demo_margin_empty_ack'}, rows)
+        self.assertIn('isolated_collateral_ack_readback_pending', {row['copy_status'] for row in rows})
+        self.assertNotIn('isolated_collateral_verified', {row['copy_status'] for row in rows})
         db = self.observers[0].db
         self.assertEqual(db.execute('SELECT status,error_type FROM copy_margin_receipts').fetchone(),
-                         ('unknown', 'ValueError'))
+                         ('acknowledged', None))
         self.restart()
         self.cycle()
         self.assertEqual(db.execute('SELECT result FROM copy_margin_dispatch').fetchone(), (None,))
         self.add('BTC', 'B', '10')
         self.cycle(); self.cycle()
         self.assertEqual(self.model.positions['BTC-USDT'], 0)
+        self.assertEqual(len([c for c in self.model.calls if c[1].endswith('trade/positionMargin')]), 1)
+
+    def test_empty_margin_ack_is_verified_only_with_matching_readback(self):
+        self.model.source(self.addresses[0])['isolated']['BTC'] = '1500'
+        self.model.empty_margin_ack_once = True
+        self.model.apply_empty_margin_ack = True
+        self.add('BTC', 'A', '10')
+        self.cycle()
+        db = self.observers[0].db
+        self.assertEqual(db.execute('SELECT status FROM copy_margin_receipts').fetchone(),
+                         ('acknowledged',))
+        result = json.loads(db.execute('SELECT result FROM copy_margin_dispatch').fetchone()[0])
+        self.assertEqual(D(result['verified']['initialMargin']), D('297'))
+        self.restart()
+        self.cycle()
         self.assertEqual(len([c for c in self.model.calls if c[1].endswith('trade/positionMargin')]), 1)
 
     def test_legacy_uncommitted_entry_with_pending_margin_recovers_then_closes_once(self):
