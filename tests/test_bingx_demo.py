@@ -342,6 +342,17 @@ class DemoTests(unittest.TestCase):
         source.poll.assert_called_once()
         x._request.assert_called_once_with('GET', 'user/positions')
 
+    def test_full_balance_adoption_needs_explicit_adoption_and_minimum(self):
+        source, copier, x = self.funding_fixture()
+        self.assertFalse(confirm_demo_funding(source, copier, x, None))
+        x.equity.return_value = D('9.99')
+        self.assertFalse(confirm_demo_funding(source, copier, x, None, adopt_funded=True))
+        x.equity.return_value = D('594.3133')
+        self.assertTrue(confirm_demo_funding(source, copier, x, None, adopt_funded=True))
+        record = json.loads(copier.db.execute("SELECT value FROM meta WHERE key='demo_funding_verified'").fetchone()[0])
+        self.assertEqual((record['allocation_policy'], record['allocation']), ('full_balance', '594.3133'))
+        source.poll.assert_called_once()
+
     def test_existing_funds_need_explicit_adoption_and_sufficient_actual_balance(self):
         source, copier, x = self.funding_fixture()
         self.assertFalse(confirm_demo_funding(source, copier, x, D(300)))

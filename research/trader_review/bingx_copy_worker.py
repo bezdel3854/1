@@ -245,7 +245,9 @@ def cycle(source, copier, execution, *, min_equity=Decimal('100'), allowed_symbo
                 if live_allocation is not None:
                     equity = min(equity, live_allocation)
                 ratio = equity / source_equity
-                if copy_allocation is not None and hasattr(execution, 'copy_ratio'):
+                if ((copy_allocation is not None
+                     or (demo and getattr(execution, 'full_demo_balance', False) is True))
+                        and hasattr(execution, 'copy_ratio')):
                     ratio = execution.copy_ratio(account, equity)
             if hasattr(execution, 'set_context'):
                 saved_ratio = db.execute('SELECT ratio FROM copied_positions WHERE epoch=?',

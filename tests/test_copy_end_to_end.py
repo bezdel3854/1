@@ -254,10 +254,10 @@ class WorkerHTTPTests(unittest.TestCase):
         self.restart()
         self.cycle()  # Fresh baseline: no historical execution may become an entry.
 
-    def restart(self):
+    def restart(self, allocation=300):
         self.workers=[]
         for i,(p,a,o) in enumerate(zip(self.paths,self.addresses,self.observers)):
-            x=BingXDemoExecution('test-key','test-secret',str(p),allocation=300,trading_enabled=True,
+            x=BingXDemoExecution('test-key','test-secret',str(p),allocation=allocation,trading_enabled=True,
                 source_client=PublicInfo(),source_address=a,expected_uid='39793606')
             x.peer_journals=[q for q in self.paths if q!=p]
             self.workers.append((FillObserver(o.db,a),HyperliquidBingXCopy(o.db,x,1),x))
@@ -277,6 +277,26 @@ class WorkerHTTPTests(unittest.TestCase):
 
     def entries(self):
         return [r for r in self.model.orders.values() if r.get('timeInForce')=='FOK']
+
+    def test_third_source_full_vst_sizes_from_latest_shared_equity(self):
+        self.addresses.append('0x'+'3'*40)
+        path = Path(self.tmp.name)/'2.sqlite'
+        self.paths.append(path)
+        self.observers.append(Observer(str(path),self.addresses[-1],'HTTP integration'))
+        self.restart(allocation=None)
+        self.cycle()
+        self.assertEqual(self.entries(), [])
+        self.model.equity = '600'
+        self.add('BTC','B','10',source=2)
+        self.cycle()
+        self.assertEqual(self.model.positions['BTC-USDT'], D('5.940'))
+        self.model.equity = '650'
+        self.add('ETH','B','10',source=0)
+        self.cycle()
+        # BTC used 297 margin. Peer gets 99% of only 353 remaining.
+        self.assertEqual(self.model.positions['ETH-USDT'], D('3.494'))
+        self.assertEqual(len(self.entries()), 2)
+        self.assertEqual(self.workers[2][2].contract_capital(), D('650'))
 
     def test_raw_fill_to_exchange_add_partial_full_exit_and_restart(self):
         self.add('BTC','B','10')

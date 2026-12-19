@@ -1,4 +1,4 @@
-"""Copy to BingX's real VST exchange, using a fixed allocation of its funds.
+"""Copy to BingX's real VST exchange, using a shared allocation of its funds.
 
 No local/synthetic balance or PnL. This executable has no live-host option.
 """
@@ -40,8 +40,9 @@ class BingXDemoExecution(StrictBingXExecution):
     def __init__(self, *args, allocation, **kwargs):
         if kwargs.pop('environment', 'demo') != 'demo':
             raise ValueError('Demo worker cannot use real funds')
-        self.allocation = Decimal(allocation)
-        if not self.allocation.is_finite() or self.allocation < 10:
+        self.full_demo_balance = allocation is None
+        self.allocation = None if self.full_demo_balance else Decimal(allocation)
+        if self.allocation is not None and (not self.allocation.is_finite() or self.allocation < 10):
             raise ValueError('Invalid allocation')
         self._next_margin_check = 0.0
         super().__init__(*args, environment='demo', **kwargs)
@@ -74,7 +75,15 @@ class BingXDemoExecution(StrictBingXExecution):
 
     def contract_capital(self):
         # A spending allocation from actual VST funds, never a fake account balance.
-        return min(self.equity(), self.allocation)
+        return self.capital_from_equity(self.equity())
+
+    def capital_from_equity(self, equity):
+        return equity if self.full_demo_balance else min(equity, self.allocation)
+
+    @property
+    def allocation_blocked_reason(self):
+        return ('aggregate_demo_margin_exceeds_full_balance' if self.full_demo_balance
+                else 'aggregate_demo_margin_exceeds_300_allocation')
 
     def copy_ratio(self, account, capital):
         summary = account['marginSummary']
@@ -96,7 +105,7 @@ class BingXDemoExecution(StrictBingXExecution):
                     for p in self._request('GET', 'user/positions') if number(p['positionAmt'])), Decimal(0))
         available = min(capital, self.contract_capital()) - used
         if available <= 0:
-            raise CopyBlocked('aggregate_demo_margin_exceeds_300_allocation')
+            raise CopyBlocked(self.allocation_blocked_reason)
         return available * Decimal('.99') / denominator
 
     def isolated_accounting(self, position, signed_quantity, entry_notional):
@@ -186,7 +195,7 @@ class BingXDemoExecution(StrictBingXExecution):
             collateral = number(source['marginUsed']) - number(source['unrealizedPnl'])
             additional = max(additional, quantity * collateral / abs(number(source['szi'], positive=False)))
         if used + additional > self.contract_capital():
-            raise CopyBlocked('aggregate_demo_margin_exceeds_300_allocation')
+            raise CopyBlocked(self.allocation_blocked_reason)
         return super().opening_parameters(signal_id, symbol, side, quantity, deadline_ms)
 
     def verify_refreshed_entry_budget(self, contract, quantity, price):
@@ -205,7 +214,7 @@ class BingXDemoExecution(StrictBingXExecution):
             else:
                 used += margin
         if used + max(same, number(contract.target_margin, positive=True)) > self.contract_capital():
-            raise CopyBlocked('aggregate_demo_margin_exceeds_300_allocation')
+            raise CopyBlocked(self.allocation_blocked_reason)
 
     def _margin_position(self, symbol, position_id=None):
         positions = self._positions(symbol)
@@ -316,7 +325,7 @@ class BingXDemoExecution(StrictBingXExecution):
             if number(p['positionAmt']):
                 used += number(p['initialMargin'], positive=True)
         if used + max(delta, Decimal(0)) > self.contract_capital():
-            raise CopyBlocked('aggregate_demo_margin_exceeds_300_allocation')
+            raise CopyBlocked(self.allocation_blocked_reason)
         with sqlite3.connect(self.journal_path) as db:
             dispatch = db.execute('INSERT INTO copy_margin_dispatch '
                 '(epoch,position_id,symbol,before_margin,target_margin,quantity) VALUES (?,?,?,?,?,?)',
@@ -520,8 +529,13 @@ def confirm_demo_funding(source, copier, execution, allocation, *, adopt_funded=
     """Adopt an existing flat VST account without resetting its real balance."""
     execution.verify_account_identity()
     actual = execution.equity()
-    if actual < allocation or (not adopt_funded and actual != allocation):
+    if allocation is None:
+        if not adopt_funded or actual < 10:
+            return False
+    elif actual < allocation or (not adopt_funded and actual != allocation):
         return False
+    policy = 'full_balance' if allocation is None else 'fixed'
+    effective_allocation = actual if allocation is None else allocation
     db = copier.db
     for table in ('bingx_submissions', 'copied_positions', 'copy_exit_dispatch',
                   'copy_exit_orders', 'copy_plans'):
@@ -535,13 +549,13 @@ def confirm_demo_funding(source, copier, execution, allocation, *, adopt_funded=
     start = time.time_ns() // 1_000_000
     with db:
         db.execute("INSERT OR REPLACE INTO meta VALUES ('demo_funding_verified',?)",
-                   (json.dumps({'actual_equity': str(actual), 'allocation': str(allocation),
+                   (json.dumps({'actual_equity': str(actual), 'allocation': str(effective_allocation), 'allocation_policy': policy,
                                 'adopted_existing_funds': adopt_funded, 'time_ms': start}),))
         db.execute('UPDATE copy_cutover SET ms=? WHERE id=1', (start,))
     copier.cutover_ms = start
     print(json.dumps({'mode': 'BINGX_VST', 'status': 'funding_confirmed_waiting_for_new_entry',
                       'source': source.address, 'account_uid_verified': True,
-                      'actual_exchange_equity': str(actual), 'allocation_from_vst': str(allocation),
+                      'actual_exchange_equity': str(actual), 'allocation_from_vst': str(effective_allocation), 'allocation_policy': policy,
                       'exchange_positions': 0, 'exchange_open_orders': 0}), flush=True)
     return True
 
@@ -557,13 +571,26 @@ def main():
     parser.add_argument('--address', required=True)
     parser.add_argument('--additional-address', action='append', default=[],
                         help='Follow another trader on the SAME shared VST allocation')
-    parser.add_argument('--allocation', type=Decimal, default=Decimal('300'))
+    parser.add_argument('--allocation', default='300',
+                        help='Shared fixed VST amount, or full for current signed VST equity')
     parser.add_argument('--uid', required=True)
     parser.add_argument('--seed-current', action='store_true')
     parser.add_argument('--once', action='store_true')
     parser.add_argument('--adopt-funded-account', action='store_true',
                         help='Adopt existing flat VST funds after UID verification')
     args = parser.parse_args()
+    if args.allocation == 'full':
+        if not args.adopt_funded_account:
+            parser.error('Full balance requires explicit funded VST account adoption')
+        args.allocation = None
+    else:
+        try:
+            args.allocation = Decimal(args.allocation)
+            if not args.allocation.is_finite() or args.allocation < 10:
+                raise ValueError('Invalid allocation')
+        except (ArithmeticError, ValueError):
+            parser.error('Allocation must be a finite VST amount of at least 10, or full')
+    policy = 'full_balance' if args.allocation is None else 'fixed'
     if args.seed_current:
         parser.error('Existing source positions must not be copied; wait for a new entry')
     addresses = [a.lower() for a in [args.address, *args.additional_address]]
@@ -585,12 +612,14 @@ def main():
                 source_address=address, expected_uid=args.uid)
             runner.peer_journals = tuple(other for other in paths if other != path)
             runner.verify_account_identity()
-            if runner.equity() < 10:
+            actual = runner.equity()
+            if actual < 10:
                 raise RuntimeError('Insufficient ACTUAL VST exchange equity')
             copier = HyperliquidBingXCopy(observer.db, runner, time.time_ns() // 1_000_000)
             workers.append((source, copier, runner))
             print(json.dumps({'mode': 'BINGX_VST', 'api_origin': runner.api_origin,
-                'source': address, 'journal': str(path), 'shared_allocation_from_vst': str(args.allocation),
+                'source': address, 'journal': str(path), 'allocation_policy': policy,
+                'shared_allocation_from_vst': str(runner.capital_from_equity(actual)),
                 'entry_policy': 'confirmed_fills_only', 'entry_order': 'LIMIT_FOK',
                 'max_adverse_entry_pct': '0.2'}), flush=True)
             funding = observer.db.execute("SELECT value FROM meta WHERE key='demo_funding_verified'").fetchone()
@@ -599,7 +628,7 @@ def main():
                                                adopt_funded=args.adopt_funded_account):
                     print(json.dumps({'mode': 'BINGX_VST', 'status': 'paused_until_actual_vst_funding',
                         'source': address, 'actual_exchange_equity': str(runner.equity()),
-                        'required_equity': str(args.allocation)}), flush=True)
+                        'required_equity': str(10 if args.allocation is None else args.allocation)}), flush=True)
                     if args.once:
                         return
                     time.sleep(15)
@@ -614,9 +643,10 @@ def main():
                     # Each adapter checks ALL account positions before any new
                     # margin is added. The allocation is shared, never multiplied.
                     cycle_sources(workers, min_equity=Decimal('10'), allowed_symbols=None)
+                actual = execution.equity()
                 print(json.dumps({'mode': 'BINGX_VST', 'poll_ms': time.time_ns() // 1_000_000,
-                    'actual_exchange_equity': str(execution.equity()),
-                    'shared_allocation_from_vst': str(args.allocation), 'sources': addresses,
+                    'actual_exchange_equity': str(actual), 'allocation_policy': policy,
+                    'shared_allocation_from_vst': str(execution.capital_from_equity(actual)), 'sources': addresses,
                     'managed_positions': sum(c.db.execute('SELECT count(*) FROM copied_positions').fetchone()[0]
                                              for _, c, _ in workers)}), flush=True)
             except Exception as error:
