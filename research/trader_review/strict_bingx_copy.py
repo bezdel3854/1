@@ -254,7 +254,8 @@ class StrictBingXExecution(BingXExecution):
                                 copy_executed_entries_only=self.copy_executed_entries_only,
                                 for_exit_sync=for_exit_sync,
                                 allow_isolated_collateral=self.supports_isolated_collateral,
-                                isolated_accounting=self.isolated_accounting)
+                                isolated_accounting=self.isolated_accounting,
+                                allow_native_tp_limit_default=(self.environment == 'demo'))
 
     def _entry_contract(self, symbol, ratio, quantity, deadline_ms, *, stage):
         if self.recheck_entry_order_races and deadline_ms is not None:
@@ -347,7 +348,15 @@ class StrictBingXExecution(BingXExecution):
             raise CopyBlocked('symbol_reserved_by_another_trader')
         if any(p.get('symbol') not in managed_symbols | peer_symbols for p in all_positions):
             raise CopyBlocked('manual_or_unowned_position_requires_separate_copy_account')
-        positions, orders = self._positions(symbol), self._orders(symbol)
+        if self.environment == 'demo' and before:
+            # One request per endpoint, no order writes in parallel. Keep the
+            # whole-account read above and the final pre-dispatch checks below.
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                position_read = pool.submit(self._positions, symbol)
+                order_read = pool.submit(self._orders, symbol)
+                positions, orders = position_read.result(), order_read.result()
+        else:
+            positions, orders = self._positions(symbol), self._orders(symbol)
         with sqlite3.connect(self.journal_path) as db:
             owned_ids = {r[0] for r in db.execute('SELECT order_id FROM copy_exit_orders')}
         if any(str(o.get('orderID', o.get('orderId'))) not in owned_ids for o in orders):
@@ -362,9 +371,16 @@ class StrictBingXExecution(BingXExecution):
         if (side == 'BUY') != (contract.position_side == 'LONG'):
             raise CopyBlocked('source_reversed_before_dispatch')
         brackets = self.entry_brackets(contract)
-        leverage = self._request('GET', 'trade/leverage', symbol=symbol)
-        margin = self._request('GET', 'trade/marginType', symbol=symbol)
-        hedge = self.hedge_mode()
+        if self.environment == 'demo' and before:
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                leverage_read = pool.submit(self._request, 'GET', 'trade/leverage', symbol=symbol)
+                margin_read = pool.submit(self._request, 'GET', 'trade/marginType', symbol=symbol)
+                hedge_read = pool.submit(self.hedge_mode)
+                leverage, margin, hedge = leverage_read.result(), margin_read.result(), hedge_read.result()
+        else:
+            leverage = self._request('GET', 'trade/leverage', symbol=symbol)
+            margin = self._request('GET', 'trade/marginType', symbol=symbol)
+            hedge = self.hedge_mode()
         changes = settings_plan(contract, leverage, margin, hedge=hedge,
                                 target_has_position=bool(positions), target_has_orders=bool(orders))
         for method, path, parameters in changes:

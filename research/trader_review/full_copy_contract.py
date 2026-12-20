@@ -180,7 +180,8 @@ def isolated_collateral(position, quantity, source_margin, leverage, *, use_posi
 def compile_contract(account, orders, coin, target_equity, rules, *, observed_ms,
                      now_ms=None, ratio=None, target_quantity=None, require_protection=True,
                      copy_executed_entries_only=False, for_exit_sync=False,
-                     allow_isolated_collateral=False, isolated_accounting=None):
+                     allow_isolated_collateral=False, isolated_accounting=None,
+                     allow_native_tp_limit_default=False):
     now_ms = time.time_ns() // 1_000_000 if now_ms is None else now_ms
     if not isinstance(observed_ms, int) or not 0 <= now_ms - observed_ms <= 5000:
         raise CopyBlocked('stale_or_future_source_snapshot')
@@ -297,9 +298,17 @@ def compile_contract(account, orders, coin, target_equity, rules, *, observed_ms
         tif = None
         if kind in ('STOP', 'TAKE_PROFIT', 'LIMIT'):
             tif_map = {'Gtc': 'GTC', 'Ioc': 'IOC', 'Alo': 'PostOnly'}
-            if o.get('tif') not in tif_map:
+            source_tif = o.get('tif')
+            if (allow_native_tp_limit_default and copy_executed_entries_only
+                    and kind == 'TAKE_PROFIT' and whole
+                    and o.get('isTrigger') is True and 'tif' in o and source_tif is None):
+                # Native Hyperliquid position TP is a trigger (no TIF field at
+                # creation). A public limit-TP lifecycle reports null before
+                # triggering and Gtc on its resulting limit order.
+                source_tif = 'Gtc'
+            if source_tif not in tif_map:
                 raise CopyBlocked('unknown_source_time_in_force')
-            tif = tif_map[o['tif']]
+            tif = tif_map[source_tif]
         exits.append(ExitOrder(str(o['oid']), kind, 'SELL' if long else 'BUY', str(q), whole,
                                stop, limit, tif, 'MARK_PRICE' if trigger else None))
     stops = [o for o in exits if o.kind in ('STOP', 'STOP_MARKET')]

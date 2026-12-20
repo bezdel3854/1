@@ -51,6 +51,32 @@ class ContractTests(unittest.TestCase):
                          {'type': 'STOP_MARKET', 'stopPrice': 90.0, 'workingType': 'MARK_PRICE', 'stopGuaranteed': False})
         self.assertIsInstance(json.loads(brackets['takeProfit'])['stopPrice'], float)
 
+    def test_demo_whole_position_tp_limit_uses_native_trigger_default(self):
+        order = self.orders[1]
+        order.update(orderType='Take Profit Limit', tif=None, limitPx='109')
+        opts = dict(copy_executed_entries_only=True, allow_native_tp_limit_default=True)
+        for overrides in ({'copy_executed_entries_only': False},
+                          {'allow_native_tp_limit_default': False}):
+            with self.assertRaisesRegex(CopyBlocked, 'unknown_source_time_in_force'):
+                self.compile(**(opts | overrides))
+        with self.assertRaisesRegex(CopyBlocked, 'unknown_source_time_in_force'):
+            self.compile(copy_executed_entries_only=True)
+        tp = self.compile(**opts).exits[1]
+        self.assertEqual((tp.kind, tp.time_in_force, D(tp.stop_price), D(tp.price)),
+                         ('TAKE_PROFIT', 'GTC', D('110'), D('109')))
+        for changes in (dict(tif='Unexpected'), dict(tif=None, sz='5', isPositionTpsl=False),
+                        dict(tif=None, sz='5')):
+            order.update(tif=None, sz='0', isPositionTpsl=True)
+            order.update(changes)
+            with self.assertRaisesRegex(CopyBlocked, 'unknown_source_time_in_force'):
+                self.compile(**opts)
+        order.update(sz='0', isPositionTpsl=True)
+        order.pop('tif')
+        with self.assertRaisesRegex(CopyBlocked, 'unknown_source_time_in_force'):
+            self.compile(**opts)
+        order.update(tif='Ioc')
+        self.assertEqual(self.compile(**opts).exits[1].time_in_force, 'IOC')
+
     def test_no_inflation_to_minimum_notional(self):
         with self.assertRaisesRegex(CopyBlocked, 'below_exchange_minimum'):
             scaled_quantity('1', '.001', '.001', '.001', '2', '100')

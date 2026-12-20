@@ -317,6 +317,32 @@ class WorkerHTTPTests(unittest.TestCase):
         self.assertEqual(self.observers[0].db.execute('SELECT count(*) FROM copied_positions').fetchone()[0],0)
         self.assertEqual(len(self.entries()),2)
 
+    def test_demo_add_runs_independent_settings_reads_in_parallel(self):
+        self.add('BTC', 'B', '10')
+        self.cycle()
+        initial = self.model.positions['BTC-USDT']
+        self.add('BTC', 'B', '5')
+        execution = self.workers[0][2]
+        request = execution._request
+        main_thread = threading.get_ident()
+        group = threading.Barrier(3)
+        paths = ('trade/leverage', 'trade/marginType', 'positionSide/dual')
+        reads = []
+
+        def observed(method, path, **parameters):
+            if threading.get_ident() != main_thread:
+                self.assertEqual(method, 'GET')
+                if path in paths:
+                    reads.append(path)
+                    group.wait(timeout=3)
+            return request(method, path, **parameters)
+
+        with patch.object(execution, '_request', side_effect=observed):
+            self.cycle()
+        self.assertCountEqual(reads, paths)
+        self.assertGreater(self.model.positions['BTC-USDT'], initial)
+        self.assertEqual(len(self.entries()), 2)
+
     def test_add_arriving_between_source_snapshot_reads_is_not_a_contract_amendment(self):
         self.add('BTC','B','10')
         self.model.grow_at_read=4
