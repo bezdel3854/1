@@ -123,6 +123,80 @@ class DemoTests(unittest.TestCase):
             self.assertNotIn('secret',report['records'][0])
             self.assertNotIn('memo',report['records'][0])
 
+    def test_vst_history_verified_addition_prevents_duplicate_and_counts_shared_margin(self):
+        with tempfile.TemporaryDirectory() as root:
+            path=root+'/vst.sqlite'
+            peer_path=root+'/peer.sqlite'
+            position=dict(positionId='2135395036485914626',symbol='BTC-USDT',
+                          positionAmt='0.0264',positionSide='SHORT',isolated=True,
+                          initialMargin='598.1184',avgPrice='45312.0',leverage=2)
+            contract=dict(symbol='BTC-USDT',position_side='SHORT',margin_type='ISOLATED',
+                          target_quantity='0.0264',target_margin='599.2831',
+                          isolated_collateral_adjusted=True,isolated_extra_margin='1.1647')
+            posts=[]
+            def request(method, endpoint, **params):
+                if method=='POST':
+                    posts.append(params)
+                    return {}  # the actual demo endpoint returns an empty success acknowledgement
+                if endpoint=='user/positions':
+                    return [dict(position)]
+                self.assertEqual(endpoint,'positionMargin/history')
+                self.assertEqual(params['positionId'],position['positionId'])
+                with sqlite3.connect(path) as db:
+                    requested=db.execute('SELECT requested_ms FROM copy_margin_receipts ORDER BY dispatch_id DESC LIMIT 1').fetchone()[0]
+                return {'total':1,'records':[dict(positionId=position['positionId'],
+                         symbol='BTC-USDT',time=requested//1000*1000,
+                         changeReason='ManualMarginAddition',marginChange='1.16470000',
+                         marginAfterChange='599.28310000')]}
+            def make():
+                x=BingXDemoExecution('demo','secret',path,allocation=None,source_client=None,
+                                     source_address='source',trading_enabled=True)
+                x.verify_account_identity=Mock()
+                x.equity=Mock(return_value=D('607.7847'))
+                x._positions=Mock(return_value=[dict(position)])
+                x._request=request
+                return x
+            x=make()
+            x._sync_collateral('epoch',contract)
+            x._sync_collateral('epoch',contract)
+            make()._sync_collateral('epoch',contract)
+            self.assertEqual(len(posts),1)
+            self.assertEqual(posts[0]['amount'],'1.1647')
+            self.assertEqual(x._effective_isolated_margin(position),D('599.2831'))
+            with sqlite3.connect(path) as db:
+                result=json.loads(db.execute('SELECT result FROM copy_margin_dispatch').fetchone()[0])
+            self.assertEqual(result['history_verified']['margin_after_change'],'599.28310000')
+            # The other source counts the verified adjustment too.
+            peer=BingXDemoExecution('demo','secret',peer_path,allocation=None,
+                                    source_client=None,source_address='peer')
+            peer.peer_journals=(path,)
+            self.assertEqual(peer._effective_isolated_margin(position),D('599.2831'))
+            with self.assertRaises(ReconciliationRequired):
+                peer._effective_isolated_margin(dict(position,positionAmt='0.0265'))
+            self.assertEqual(peer._effective_isolated_margin(dict(position,initialMargin='599.2831')),D('599.2831'))
+
+    def test_margin_history_requires_unique_exact_matching_addition(self):
+        with tempfile.TemporaryDirectory() as root:
+            x=BingXDemoExecution('demo','secret',root+'/vst.sqlite',allocation=300,
+                                 source_client=None,source_address='source')
+            now=time.time_ns()//1000000-2000
+            row=dict(positionId='12',symbol='BTC-USDT',time=now//1000*1000,
+                     changeReason='ManualMarginAddition',marginChange='1.1647',
+                     marginAfterChange='599.2831')
+            good={'total':1,'records':[row]}
+            for bad in [{'total':0,'records':[]},
+                        {'total':2,'records':[row,row]},
+                        {'total':1,'records':[dict(row,positionId='13')]},
+                        {'total':1,'records':[dict(row,marginChange='1.1646')]},
+                        {'total':1,'records':[dict(row,changeReason='FundingFeeSettlement')]},
+                        {'total':1,'records':[dict(row,marginAfterChange='600')]},
+                        {'total':1,'records':[dict(row,time=now-60000)]}]:
+                x._request=Mock(return_value=bad)
+                self.assertIsNone(x._verify_margin_history('12','BTC-USDT',D('598.1184'),D('599.2831'),now))
+            x._request=Mock(return_value=good)
+            self.assertIsNotNone(x._verify_margin_history('12','BTC-USDT',D('598.1184'),D('599.2831'),now))
+            self.assertIsNone(x._verify_margin_history('12','BTC-USDT',D('599.2831'),D('598.1184'),now))
+
     def test_source_fill_fees_and_funding_are_not_margin_transfers(self):
         with tempfile.TemporaryDirectory() as root:
             path = root + '/vst.sqlite'

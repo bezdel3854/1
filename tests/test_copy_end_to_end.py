@@ -46,6 +46,8 @@ class ExchangeModel:
         self.break_position_read_once = False
         self.empty_margin_ack_once = False
         self.apply_empty_margin_ack = False
+        self.history_only_margin_ack = False
+        self.margin_history = []
         self.equity = '489.8475'
         self.execution_price = D('100')
 
@@ -157,11 +159,25 @@ class ExchangeModel:
             return dict(marginType=self.settings.get(symbol, (lev, margin))[1])
         if path == 'trade/openOrders':
             return dict(orders=[r for r in self.orders.values() if r['status']=='NEW' and (not symbol or r['symbol']==symbol)])
+        if path == 'positionMargin/history':
+            assert method == 'GET' and p['positionId'] == '12345'
+            records=[r for r in self.margin_history if r['symbol']==symbol and
+                     int(p['startTime'])<=r['time']<=int(p['endTime'])]
+            return dict(total=len(records),records=records)
         if path == 'trade/positionMargin':
             assert p['positionId'] == '12345' and 'positionSide' not in p
             if self.margin_refusal_code is not None:
                 if self.break_refusal_readback:
                     self.break_position_read_once = True
+                return {}
+            if self.empty_margin_ack_once and self.history_only_margin_ack:
+                before = self.collateral.get(symbol,abs(self.positions[symbol])*100/D(self.settings[symbol][0]))
+                delta=D(p['amount'])
+                assert p['type']=='1'
+                self.margin_history.append(dict(symbol=symbol,positionId=p['positionId'],
+                    time=int(p['timestamp'])//1000*1000,changeReason='ManualMarginAddition',
+                    marginChange=str(delta),marginAfterChange=str(before+delta)))
+                # VST initialMargin remains the opening value; independent history is authoritative.
                 return {}
             if self.empty_margin_ack_once and not self.apply_empty_margin_ack:
                 return {}
@@ -787,6 +803,21 @@ class WorkerHTTPTests(unittest.TestCase):
         self.cycle(); self.cycle()
         self.assertEqual(self.model.positions['BTC-USDT'], 0)
         self.assertEqual(len([c for c in self.model.calls if c[1].endswith('trade/positionMargin')]), 1)
+
+    def test_empty_margin_ack_with_exact_history_and_stale_initial_margin(self):
+        self.model.source(self.addresses[0])['isolated']['BTC']='1500'
+        self.model.empty_margin_ack_once=True
+        self.model.history_only_margin_ack=True
+        self.add('BTC','A','10');self.cycle()
+        db=self.observers[0].db
+        result=json.loads(db.execute('SELECT result FROM copy_margin_dispatch').fetchone()[0])
+        self.assertEqual(D(result['history_verified']['margin_after_change']),D('297'))
+        self.assertEqual(D(result['verified']['initialMargin']),D('198'))
+        self.restart();self.cycle()
+        self.assertEqual(len([c for c in self.model.calls if c[1].endswith('trade/positionMargin')]),1)
+        self.add('BTC','B','10');self.cycle();self.cycle()
+        self.assertEqual(self.model.positions['BTC-USDT'],0)
+        self.assertEqual(len([c for c in self.model.calls if c[1].endswith('trade/positionMargin')]),1)
 
     def test_empty_margin_ack_is_verified_only_with_matching_readback(self):
         self.model.source(self.addresses[0])['isolated']['BTC'] = '1500'

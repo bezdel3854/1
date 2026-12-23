@@ -102,7 +102,7 @@ class BingXDemoExecution(StrictBingXExecution):
         denominator = max(denominator, collateral)
         if denominator <= 0:
             raise CopyBlocked('invalid_source_capital')
-        used = sum((number(p['initialMargin'], positive=True)
+        used = sum((self._effective_isolated_margin(p)
                     for p in self._request('GET', 'user/positions') if number(p['positionAmt'])), Decimal(0))
         available = min(capital, self.contract_capital()) - used
         if available <= 0:
@@ -183,7 +183,7 @@ class BingXDemoExecution(StrictBingXExecution):
                 continue
             margin = size * number(position['markPrice'], positive=True) / number(position['leverage'], positive=True)
             if position.get('isolated') is True:
-                margin = max(margin, number(position.get('initialMargin'), positive=True))
+                margin = max(margin, self._effective_isolated_margin(position))
             used += margin
         rules = self._rules(symbol)
         account = self.source_client.get('clearinghouseState', user=self.source_address)
@@ -209,13 +209,94 @@ class BingXDemoExecution(StrictBingXExecution):
                 continue
             margin = abs(number(p['positionAmt'])) * number(p['markPrice'], positive=True) / number(p['leverage'], positive=True)
             if p.get('isolated') is True:
-                margin = max(margin, number(p.get('initialMargin'), positive=True))
+                margin = max(margin, self._effective_isolated_margin(p))
             if p['symbol'] == contract.symbol:
                 same += margin
             else:
                 used += margin
         if used + max(same, number(contract.target_margin, positive=True)) > self.contract_capital():
             raise CopyBlocked(self.allocation_blocked_reason)
+
+    def _effective_isolated_margin(self, position):
+        """Use an independently verified margin transfer when VST reports the
+        original initialMargin. Keep the extra collateral in shared budgets.
+        Unknown changes of quantity or reported margin still require review.
+        """
+        raw = number(position.get('initialMargin'), positive=True)
+        position_id = str(position.get('positionId', ''))
+        symbol = position.get('symbol')
+        if position.get('isolated') is not True or not position_id.isdigit() or not symbol:
+            return raw
+        matches = []
+        for path in (self.journal_path, *self.peer_journals):
+            uri = Path(path).resolve().as_uri() + '?mode=ro'
+            with sqlite3.connect(uri, uri=True) as db:
+                rows = db.execute(
+                    'SELECT quantity,target_margin,result FROM copy_margin_dispatch '
+                    'WHERE position_id=? AND symbol=? AND result IS NOT NULL ORDER BY id DESC',
+                    (position_id,symbol)).fetchall()
+            for qty,target,serialized in rows:
+                result = json.loads(serialized)
+                if result.get('verified') is not None and not result.get('flat'):
+                    matches.append((qty,target,result))
+                    break
+        if not matches:
+            return raw
+        if len(matches) != 1:
+            raise ReconciliationRequired('Isolated margin history belongs to multiple journals')
+        qty,target,result = matches[0]
+        if not result.get('history_verified'):
+            return raw  # normal exact signed position readback
+        target = number(target, positive=True)
+        reported = number(result['history_verified']['reported_initial_margin'], positive=True)
+        if abs(number(position['positionAmt'])) != number(qty):
+            raise ReconciliationRequired('History-verified collateral quantity changed')
+        if abs(raw-target) <= _MARGIN_TOLERANCE:
+            return raw
+        if raw == reported:
+            return target
+        raise ReconciliationRequired('History-verified collateral readback changed')
+
+    def _verify_margin_history(self, position_id, symbol, before, target, requested_ms):
+        """Confirm the exact acknowledged addition, not an arbitrary record."""
+        if (type(requested_ms) is not int or requested_ms <= 0 or
+                not str(position_id).isdigit() or target <= before):
+            return None
+        now = time.time_ns() // 1_000_000
+        lower = requested_ms//1000*1000
+        upper = min(now, lower+10_000)
+        if upper < lower:
+            return None
+        try:
+            page = self._request('GET','positionMargin/history',version=1,
+                symbol=symbol,positionId=position_id,startTime=lower,endTime=upper,
+                pageIndex=1,pageSize=20)
+            if (not isinstance(page,dict) or not isinstance(page.get('records'),list)
+                    or type(page.get('total')) is not int or page['total'] != len(page['records'])
+                    or page['total'] > 20):
+                return None
+            manual = []
+            for row in page['records']:
+                if (not isinstance(row,dict) or str(row.get('positionId')) != position_id
+                        or row.get('symbol') != symbol):
+                    return None
+                stamp = int(number(row['time']))
+                if not lower <= stamp <= upper:
+                    return None
+                if row.get('changeReason') == 'ManualMarginAddition':
+                    manual.append(row)
+                elif row.get('changeReason') not in ('FundingFeeSettlement','OpenPosition'):
+                    return None
+            if len(manual)!=1:
+                return None
+            row = manual[0]
+            if (number(row['marginChange']) != target-before or
+                    number(row['marginAfterChange']) != target):
+                return None
+            return {'time':int(number(row['time'])), 'margin_change':str(number(row['marginChange'])),
+                    'margin_after_change':str(number(row['marginAfterChange']))}
+        except (OSError,ValueError,RuntimeError,ArithmeticError,KeyError,TypeError):
+            return None  # absence or malformed history never authorizes another POST
 
     def _margin_position(self, symbol, position_id=None):
         positions = self._positions(symbol)
@@ -237,15 +318,16 @@ class BingXDemoExecution(StrictBingXExecution):
         with sqlite3.connect(self.journal_path) as db:
             rows = db.execute(
                 'SELECT d.id,d.position_id,d.symbol,d.before_margin,d.target_margin,d.quantity,'
-                'r.status,r.api_code FROM copy_margin_dispatch d '
+                'r.status,r.api_code,r.requested_ms FROM copy_margin_dispatch d '
                 'LEFT JOIN copy_margin_receipts r ON r.dispatch_id=d.id '
                 'WHERE d.result IS NULL').fetchall()
-            for identity, position_id, symbol, before, target, quantity, status, api_code in rows:
+            for identity, position_id, symbol, before, target, quantity, status, api_code, requested_ms in rows:
                 position = self._margin_position(symbol, position_id)
                 if position is None:
                     result = {'verified': None, 'flat': True}
                 else:
-                    current = number(position['initialMargin'])
+                    raw = number(position['initialMargin'])
+                    current = self._effective_isolated_margin({**position,'symbol':symbol})
                     same_quantity = abs(number(position['positionAmt'])) == number(quantity)
                     if status == 'definitive_refusal':
                         # An exact, unchanged readback plus the durable
@@ -256,11 +338,22 @@ class BingXDemoExecution(StrictBingXExecution):
                         result = {'rejected': True, 'api_code': api_code}
                     elif same_quantity and abs(current - number(target)) <= _MARGIN_TOLERANCE:
                         result = {'verified': position, 'flat': False}
+                    elif status == 'acknowledged' and same_quantity and current == number(before):
+                        history = self._verify_margin_history(position_id,symbol,number(before),number(target),requested_ms)
+                        if history is None:
+                            raise ReconciliationRequired('Isolated margin transfer unconfirmed; never repeat blindly')
+                        history['reported_initial_margin'] = str(raw)
+                        result = {'verified': position, 'flat': False, 'history_verified':history}
                     else:
                         raise ReconciliationRequired('Isolated margin transfer unconfirmed; never repeat blindly')
                 db.execute('UPDATE copy_margin_dispatch SET result=? WHERE id=? AND result IS NULL',
                            (json.dumps(result), identity))
                 db.commit()
+                if result.get('history_verified'):
+                    print(json.dumps({'copy_status':'isolated_collateral_history_verified',
+                        'symbol':symbol,'dispatch_id':identity,
+                        'before_margin':before,'target_margin':target,
+                        'history':result['history_verified']}), flush=True)
                 if result.get('rejected'):
                     print(json.dumps({'copy_status': 'isolated_collateral_rejected', 'symbol': symbol,
                                       'dispatch_id': identity, 'api_code': api_code,
@@ -298,7 +391,7 @@ class BingXDemoExecution(StrictBingXExecution):
         position_id = str(position.get('positionId', ''))
         if not position_id.isdigit():
             raise ReconciliationRequired('Isolated collateral position ID missing')
-        before = number(position['initialMargin'], positive=True)
+        before = self._effective_isolated_margin({**position,'symbol':contract['symbol']})
         extra = contract.get('isolated_extra_margin')
         if extra is not None or contract.get('isolated_collateral_adjusted') is False:
             # Source/target fill prices differ. This is not a source margin
@@ -324,7 +417,7 @@ class BingXDemoExecution(StrictBingXExecution):
         used = Decimal(0)
         for p in self._request('GET', 'user/positions'):
             if number(p['positionAmt']):
-                used += number(p['initialMargin'], positive=True)
+                used += self._effective_isolated_margin(p)
         if used + max(delta, Decimal(0)) > self.contract_capital():
             raise CopyBlocked(self.allocation_blocked_reason)
         with sqlite3.connect(self.journal_path) as db:
