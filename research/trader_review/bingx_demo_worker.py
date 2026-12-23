@@ -631,22 +631,33 @@ def audit_closed_margin_history(execution):
                 'fields':keys, 'list_type':type(rows).__name__,
                 'list_length':len(rows) if isinstance(rows,list) else None}), flush=True)
             return
-        # Preserve numeric evidence only; never log raw responses, keys or signed URLs.
-        allowed = ('amount', 'margin', 'marginAmount', 'changeAmount', 'type',
-                   'time', 'createTime', 'updateTime', 'timestamp', 'beforeMargin',
-                   'afterMargin', 'initialMargin', 'positionId', 'status')
+        # The documented record fields are incomplete. Keep bounded numerical
+        # fields and operation enum labels from this exact position only.
+        # Never log credentials, free text, URLs, nested values, or raw response.
         records = []
         for record in rows:
             safe = {}
-            for key in allowed:
-                if key not in record:
+            fields = []
+            for key, raw in record.items():
+                if (not isinstance(key,str) or len(key)>40 or
+                        not key.replace('_','').isalnum() or any(
+                        word in key.lower() for word in ('secret','token','key','password','signature',
+                                                        'email','phone','address','uid','account'))):
+                    continue
+                fields.append(key)
+                if type(raw) not in (str,int,float) or len(str(raw))>40:
                     continue
                 try:
-                    value = number(record[key])
+                    value = number(raw)
                     safe[key] = str(value)
                 except (ArithmeticError, ValueError, TypeError, CopyBlocked):
-                    continue
-            records.append(safe)
+                    label = str(raw)
+                    if (any(word in key.lower() for word in ('type','action','operation','status','reason','currency','asset'))
+                        and label.replace('_','').replace(' ','').replace('-','').isalnum()):
+                        safe[key] = label
+                if len(safe)>=30:
+                    break
+            records.append({'fields':sorted(fields)[:40], **safe})
         print(json.dumps({'copy_status':'demo_margin_history_audit',
             'source':execution.source_address, 'dispatch_id':dispatch,
             'symbol':symbol, 'position_id':str(position_id), 'requested_ms':requested,
