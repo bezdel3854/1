@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import sqlite3
 import time
+from threading import Thread
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 
 from .bingx_execution import BingXAPIError, EntryUnfilled, HyperliquidBingXCopy, ReconciliationRequired, require_entry_deadline, balance_equity
@@ -565,6 +566,80 @@ def demo_journal_paths(primary, addresses):
                        for a in addresses[1:])]
 
 
+
+def audit_closed_margin_history(execution):
+    """Read-only evidence for the latest acknowledged-but-unverified transfer.
+
+    Never interpret empty history as a refusal or authorize another POST.
+    Runs once per worker startup, off the trading loop.
+    """
+    if execution.environment != 'demo' or execution.api_origin != 'https://open-api-vst.bingx.com':
+        return
+    try:
+        # Open the existing journal without writes and release it before network I/O.
+        uri = Path(execution.journal_path).resolve().as_uri() + '?mode=ro'
+        with sqlite3.connect(uri, uri=True) as db:
+            rows = db.execute(
+                "SELECT d.id,d.position_id,d.symbol,d.before_margin,d.target_margin,"
+                "r.requested_ms,d.result FROM copy_margin_dispatch d "
+                "JOIN copy_margin_receipts r ON r.dispatch_id=d.id "
+                "WHERE r.status='acknowledged' AND d.result IS NOT NULL "
+                "ORDER BY d.id DESC LIMIT 10").fetchall()
+        row = next((r for r in rows if json.loads(r[6]).get('flat') is True
+                    and json.loads(r[6]).get('verified') is None), None)
+        if row is None:
+            return
+        dispatch, position_id, symbol, before, target, requested, _ = row
+        now = time.time_ns() // 1_000_000
+        # Narrow window around the dispatch; exclude stale, malformed journal rows.
+        if (not str(position_id).isdigit() or not symbol.endswith('-USDT')
+                or type(requested) is not int or requested <= 0 or requested > now
+                or now-requested > 30*24*60*60*1000):
+            return
+        execution.verify_account_identity()
+        start, end = max(0, requested-60_000), min(now, requested+6*60*60*1000)
+        data = execution._request('GET', 'positionMargin/history', version=1,
+            symbol=symbol, positionId=position_id, startTime=start, endTime=end,
+            pageIndex=1, pageSize=20)
+        if (not isinstance(data, dict) or type(data.get('total')) is not int
+                or data['total'] < 0 or not isinstance(data.get('list'), list)
+                or len(data['list']) > 20 or any(not isinstance(r, dict) for r in data['list'])):
+            raise ValueError('Malformed margin history')
+        # Preserve numeric evidence only; never log raw responses, keys or signed URLs.
+        allowed = ('amount', 'margin', 'marginAmount', 'changeAmount', 'type',
+                   'time', 'createTime', 'updateTime', 'timestamp', 'beforeMargin',
+                   'afterMargin', 'initialMargin', 'positionId', 'status')
+        records = []
+        for record in data['list']:
+            safe = {}
+            for key in allowed:
+                if key not in record:
+                    continue
+                try:
+                    value = number(record[key])
+                    safe[key] = str(value)
+                except (ArithmeticError, ValueError, TypeError, CopyBlocked):
+                    continue
+            records.append(safe)
+        print(json.dumps({'copy_status':'demo_margin_history_audit',
+            'source':execution.source_address, 'dispatch_id':dispatch,
+            'symbol':symbol, 'requested_ms':requested,
+            'before_margin':str(number(before)), 'target_margin':str(number(target)),
+            'total':data['total'], 'records':records}), flush=True)
+    except BingXAPIError as error:
+        print(json.dumps({'copy_status':'demo_margin_history_unavailable',
+            'source':execution.source_address, 'api_code':error.code}), flush=True)
+    except Exception as error:
+        print(json.dumps({'copy_status':'demo_margin_history_unavailable',
+            'source':execution.source_address, 'error_type':type(error).__name__}), flush=True)
+
+
+def audit_demo_margin_histories(executions):
+    # Serial queries on independent journals; no added delay in the copy loop.
+    for execution in executions:
+        audit_closed_margin_history(execution)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--db', required=True, type=Path)
@@ -635,6 +710,9 @@ def main():
         execution = workers[0][2]
         from .copy_health import start_health
         start_health(execution, paths)
+        if not args.once:
+            Thread(target=audit_demo_margin_histories,
+                   args=([runner for _, _, runner in workers],), daemon=True).start()
         while True:
             try:
                 if len(workers) == 1:

@@ -12,7 +12,7 @@ from decimal import Decimal as D
 from unittest.mock import patch, Mock
 from urllib.parse import urlsplit
 
-from research.trader_review.bingx_demo_worker import BingXDemoExecution, confirm_demo_funding, demo_journal_paths
+from research.trader_review.bingx_demo_worker import BingXDemoExecution, confirm_demo_funding, demo_journal_paths, audit_closed_margin_history
 from research.trader_review.full_copy_contract import compile_contract, CopyBlocked
 from tests.test_full_copy_contract import fixture
 from tests.test_bingx_freshness import FakeExecution
@@ -21,6 +21,67 @@ from research.trader_review.bingx_copy_worker import batch_executed_entries
 
 
 class DemoTests(unittest.TestCase):
+    def test_closed_margin_history_audit_is_read_only_and_scoped(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = root + '/vst.sqlite'
+            x = BingXDemoExecution('demo', 'secret', path, allocation=300,
+                                   source_client=None, source_address='source',
+                                   trading_enabled=True, expected_uid='123')
+            requested = time.time_ns() // 1_000_000 - 60000
+            result = json.dumps({'flat': True, 'verified': None})
+            with sqlite3.connect(path) as db:
+                db.execute("INSERT INTO copy_margin_dispatch VALUES (27,'epoch','12345','BTC-USDT','598.1184','599.4','.0264',?)", (result,))
+                db.execute("INSERT INTO copy_margin_receipts VALUES (27,?,'acknowledged',NULL,NULL)", (requested,))
+            x.verify_account_identity = Mock()
+            x._request = Mock(return_value={'total':1,'list':[{'amount':'1.2816',
+                'time':requested, 'type':1, 'secret':'must-not-log'}]})
+            previous = Path(path).read_bytes()
+            with patch('sys.stdout', new_callable=io.StringIO) as out:
+                audit_closed_margin_history(x)
+            x.verify_account_identity.assert_called_once()
+            x._request.assert_called_once()
+            args, kwargs = x._request.call_args
+            self.assertEqual(args, ('GET', 'positionMargin/history'))
+            self.assertEqual(kwargs['version'], 1)
+            self.assertEqual(kwargs['positionId'], '12345')
+            self.assertEqual(kwargs['symbol'], 'BTC-USDT')
+            self.assertEqual(kwargs['startTime'], requested-60000)
+            self.assertEqual(Path(path).read_bytes(), previous)
+            item = json.loads(out.getvalue())
+            self.assertEqual(item['copy_status'], 'demo_margin_history_audit')
+            self.assertEqual(item['records'][0]['amount'], '1.2816')
+            self.assertNotIn('secret', out.getvalue())
+            # No access at all for a non-demo adapter.
+            x._environment = 'live'
+            x._request.reset_mock()
+            audit_closed_margin_history(x)
+            x._request.assert_not_called()
+
+    def test_closed_margin_history_empty_is_not_a_verification_or_retry(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = root + '/vst.sqlite'
+            x = BingXDemoExecution('demo','secret',path,allocation=300,
+                                  source_client=None,source_address='source')
+            requested = time.time_ns() // 1_000_000 - 60000
+            result = json.dumps({'flat':True,'verified':None})
+            with sqlite3.connect(path) as db:
+                db.execute("INSERT INTO copy_margin_dispatch VALUES (1,'epoch','12','BTC-USDT','10','11','1',?)", (result,))
+                db.execute("INSERT INTO copy_margin_receipts VALUES (1,?,'acknowledged',NULL,NULL)", (requested,))
+            x.verify_account_identity = Mock()
+            x._request = Mock(return_value={'total':0,'list':[]})
+            with patch('sys.stdout', new_callable=io.StringIO) as out:
+                audit_closed_margin_history(x)
+            self.assertEqual(json.loads(out.getvalue())['total'],0)
+            x._request.assert_called_once()
+            with sqlite3.connect(path) as db:
+                self.assertEqual(db.execute('SELECT result FROM copy_margin_dispatch').fetchone()[0],result)
+            # Even an unavailable endpoint must not affect trading or journal state.
+            x._request = Mock(side_effect=BingXAPIError(100400,'unsupported'))
+            with patch('sys.stdout', new_callable=io.StringIO) as out:
+                audit_closed_margin_history(x)
+            self.assertEqual(json.loads(out.getvalue())['copy_status'],'demo_margin_history_unavailable')
+            x._request.assert_called_once()
+
     def test_source_fill_fees_and_funding_are_not_margin_transfers(self):
         with tempfile.TemporaryDirectory() as root:
             path = root + '/vst.sqlite'
