@@ -11,7 +11,7 @@ from pathlib import Path
 import sqlite3
 import time
 from threading import Thread
-from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 
 from .bingx_execution import BingXAPIError, EntryUnfilled, HyperliquidBingXCopy, ReconciliationRequired, require_entry_deadline, balance_equity
 from .bingx_copy_worker import cycle, cycle_sources
@@ -28,6 +28,10 @@ _DEFINITE_MARGIN_REJECTIONS = frozenset({
     101206, 101253, 101479, 109400, 109420, 110426,
 })
 _MARGIN_TOLERANCE = Decimal('.01')
+# VST position initialMargin is reported at 4 decimals; history amounts
+# retain 8 decimals and can differ from the dispatched delta by one last unit.
+_MARGIN_HISTORY_QUANTUM = Decimal('.0001')
+_MARGIN_HISTORY_DELTA_UNIT = Decimal('.00000001')
 
 
 class BingXDemoExecution(StrictBingXExecution):
@@ -290,11 +294,19 @@ class BingXDemoExecution(StrictBingXExecution):
             if len(manual)!=1:
                 return None
             row = manual[0]
-            if (number(row['marginChange']) != target-before or
-                    number(row['marginAfterChange']) != target):
+            change = number(row['marginChange'])
+            after = number(row['marginAfterChange'])
+            # Observed signed VST history #28/#29: the position API
+            # rounds opening collateral to 4 places while the history
+            # uses the actual 8-place amount. Verify *both* balances
+            # at position precision and the write delta within one
+            # history unit, not the broad reconciliation tolerance.
+            if (change <= 0 or abs(change - (target-before)) > _MARGIN_HISTORY_DELTA_UNIT or
+                    (after-change).quantize(_MARGIN_HISTORY_QUANTUM, rounding=ROUND_HALF_UP) != before or
+                    after.quantize(_MARGIN_HISTORY_QUANTUM, rounding=ROUND_HALF_UP) != target):
                 return None
-            return {'time':int(number(row['time'])), 'margin_change':str(number(row['marginChange'])),
-                    'margin_after_change':str(number(row['marginAfterChange']))}
+            return {'time':int(number(row['time'])), 'margin_change':str(change),
+                    'margin_after_change':str(after)}
         except (OSError,ValueError,RuntimeError,ArithmeticError,KeyError,TypeError):
             return None  # absence or malformed history never authorizes another POST
 

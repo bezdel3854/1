@@ -218,6 +218,28 @@ class DemoTests(unittest.TestCase):
             self.assertIsNotNone(x._verify_margin_history('12','BTC-USDT',D('598.1184'),D('599.2831'),now))
             self.assertIsNone(x._verify_margin_history('12','BTC-USDT',D('599.2831'),D('598.1184'),now))
 
+    def test_margin_history_uses_observed_vst_position_and_ledger_precision(self):
+        with tempfile.TemporaryDirectory() as root:
+            x=BingXDemoExecution('demo','secret',root+'/vst.sqlite',allocation=300,
+                                 source_client=None,source_address='source')
+            now=time.time_ns()//1000000-2000
+            for before,target,change,after in [
+                ('601.2528','601.3684','0.11559999','601.36838500'),
+                ('601.4576','601.5154','0.05780000','601.51537000'),
+                ('598.1184','599.2831','1.16470000','599.28310000')]:
+                row=dict(positionId='12',symbol='BTC-USDT',time=now//1000*1000,
+                         changeReason='ManualMarginAddition',marginChange=change,
+                         marginAfterChange=after)
+                x._request=Mock(return_value={'total':1,'records':[row]})
+                result=x._verify_margin_history('12','BTC-USDT',D(before),D(target),now)
+                self.assertIsNotNone(result)
+                self.assertEqual(D(result['margin_after_change']),D(after))
+                for wrong in [dict(row,marginChange=str(D(change)+D('.00000003'))),
+                              dict(row,marginAfterChange=str(D(after)+D('.0001'))),
+                              dict(row,marginChange=str(-D(change)))]:
+                    x._request=Mock(return_value={'total':1,'records':[wrong]})
+                    self.assertIsNone(x._verify_margin_history('12','BTC-USDT',D(before),D(target),now))
+
     def test_source_fill_fees_and_funding_are_not_margin_transfers(self):
         with tempfile.TemporaryDirectory() as root:
             path = root + '/vst.sqlite'
