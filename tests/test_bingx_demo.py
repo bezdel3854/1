@@ -57,6 +57,27 @@ class DemoTests(unittest.TestCase):
             audit_closed_margin_history(x)
             x._request.assert_not_called()
 
+    def test_closed_margin_history_audit_selects_previous_unverified_transfer(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = root + '/vst.sqlite'
+            x = BingXDemoExecution('demo', 'secret', path, allocation=300,
+                                   source_client=None, source_address='source')
+            now = time.time_ns() // 1_000_000 - 60000
+            result = json.dumps({'flat':True, 'verified':None})
+            with sqlite3.connect(path) as db:
+                for i in (28,29):
+                    db.execute("INSERT INTO copy_margin_dispatch VALUES (?,'epoch',?,'BTC-USDT','10','11','1',?)", (i,str(i),result))
+                    db.execute("INSERT INTO copy_margin_receipts VALUES (?,?,'acknowledged',NULL,NULL)", (i,now))
+            x.verify_account_identity = Mock()
+            x._request = Mock(return_value={'total':0,'records':[]})
+            previous = Path(path).read_bytes()
+            with patch('sys.stdout', new_callable=io.StringIO):
+                audit_closed_margin_history(x)
+                audit_closed_margin_history(x, offset=1)
+                audit_closed_margin_history(x, offset=2)
+            self.assertEqual([c.kwargs['positionId'] for c in x._request.call_args_list], ['29','28'])
+            self.assertEqual(Path(path).read_bytes(),previous)
+
     def test_margin_history_missing_data_is_explicitly_diagnosed(self):
         with tempfile.TemporaryDirectory() as root:
             x = BingXDemoExecution('demo','secret',root+'/vst.sqlite',allocation=300,

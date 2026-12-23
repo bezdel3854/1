@@ -660,7 +660,7 @@ def demo_journal_paths(primary, addresses):
 
 
 
-def audit_closed_margin_history(execution):
+def audit_closed_margin_history(execution, offset=0):
     """Read-only evidence for the latest acknowledged-but-unverified transfer.
 
     Never interpret empty history as a refusal or authorize another POST.
@@ -679,8 +679,9 @@ def audit_closed_margin_history(execution):
                 "JOIN copy_margin_receipts r ON r.dispatch_id=d.id "
                 "WHERE r.status='acknowledged' AND d.result IS NOT NULL "
                 "ORDER BY d.id DESC LIMIT 10").fetchall()
-        row = next((r for r in rows if json.loads(r[6]).get('flat') is True
-                    and json.loads(r[6]).get('verified') is None), None)
+        eligible = [r for r in rows if json.loads(r[6]).get('flat') is True
+                    and json.loads(r[6]).get('verified') is None]
+        row = eligible[offset] if 0 <= offset < len(eligible) else None
         if row is None:
             return
         dispatch, position_id, symbol, before, target, requested, _ = row
@@ -768,6 +769,7 @@ def audit_demo_margin_histories(executions):
     # Serial queries on independent journals; no added delay in the copy loop.
     for execution in executions:
         audit_closed_margin_history(execution)
+        audit_closed_margin_history(execution, offset=1)
 
 
 def main():
