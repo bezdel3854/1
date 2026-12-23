@@ -106,6 +106,19 @@ class DemoTests(unittest.TestCase):
                 audit_closed_margin_history(x)
             self.assertEqual(json.loads(out.getvalue().splitlines()[-1])['copy_status'],
                              'demo_margin_history_schema_unexpected')
+            x._request = Mock(return_value={'total':0,'list':None})
+            with patch('sys.stdout', new_callable=io.StringIO) as out:
+                audit_closed_margin_history(x)
+            report = json.loads(out.getvalue().splitlines()[-1])
+            self.assertEqual(report['total'],0)
+            self.assertIsNone(report['record_field'])
+            x._request.assert_called_once()
+            x._request = Mock(return_value={'total':1,'records':[{'amount':'1','type':1}]})
+            with patch('sys.stdout', new_callable=io.StringIO) as out:
+                audit_closed_margin_history(x)
+            report = json.loads(out.getvalue().splitlines()[-1])
+            self.assertEqual(report['record_field'],'records')
+            self.assertEqual(report['records'][0]['amount'],'1')
 
     def test_source_fill_fees_and_funding_are_not_margin_transfers(self):
         with tempfile.TemporaryDirectory() as root:

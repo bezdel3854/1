@@ -602,7 +602,7 @@ def audit_closed_margin_history(execution):
         start, end = max(0, requested-60_000), min(now, requested+6*60*60*1000)
         print(json.dumps({'copy_status':'demo_margin_history_requested',
             'source':execution.source_address, 'dispatch_id':dispatch,
-            'symbol':symbol, 'requested_ms':requested,
+            'symbol':symbol, 'position_id':str(position_id), 'requested_ms':requested,
             'before_margin':str(number(before)), 'target_margin':str(number(target))}), flush=True)
         stage = "request"
         data = execution._request('GET', 'positionMargin/history', version=1,
@@ -610,24 +610,33 @@ def audit_closed_margin_history(execution):
             pageIndex=1, pageSize=20)
         stage = "schema"
         total = data.get('total') if isinstance(data, dict) else None
+        total = int(total) if type(total) in (int, str) and str(total).isdigit() else None
         rows = data.get('list') if isinstance(data, dict) else None
-        # The documentation says integer; permit an exact nonnegative digit string.
-        if (type(total) not in (int, str) or not str(total).isdigit()
-                or not isinstance(rows, list) or len(rows) > 20
-                or any(not isinstance(r, dict) for r in rows)):
+        field = 'list'
+        keys = sorted(k for k in data if isinstance(k,str) and len(k)<=40
+                      and k.replace('_','').isalnum())[:30] if isinstance(data,dict) else []
+        # Some demo responses omit list when total is zero or use another
+        # array field. Report the actual shape, not an inferred execution.
+        if rows is None and isinstance(data,dict):
+            candidates = [(k,data[k]) for k in keys if isinstance(data[k],list)]
+            if len(candidates)==1:
+                field, rows = candidates[0]
+            elif total==0 and not candidates:
+                field,rows = None,[]
+        if (total is None or not isinstance(rows,list) or len(rows)>20
+                or any(not isinstance(r,dict) for r in rows)):
             print(json.dumps({'copy_status':'demo_margin_history_schema_unexpected',
                 'source':execution.source_address, 'dispatch_id':dispatch,
-                'data_type':type(data).__name__, 'total_type':type(total).__name__,
-                'list_type':type(rows).__name__,
+                'data_type':type(data).__name__, 'total':total,
+                'fields':keys, 'list_type':type(rows).__name__,
                 'list_length':len(rows) if isinstance(rows,list) else None}), flush=True)
             return
-        total = int(total)
         # Preserve numeric evidence only; never log raw responses, keys or signed URLs.
         allowed = ('amount', 'margin', 'marginAmount', 'changeAmount', 'type',
                    'time', 'createTime', 'updateTime', 'timestamp', 'beforeMargin',
                    'afterMargin', 'initialMargin', 'positionId', 'status')
         records = []
-        for record in data['list']:
+        for record in rows:
             safe = {}
             for key in allowed:
                 if key not in record:
@@ -640,9 +649,9 @@ def audit_closed_margin_history(execution):
             records.append(safe)
         print(json.dumps({'copy_status':'demo_margin_history_audit',
             'source':execution.source_address, 'dispatch_id':dispatch,
-            'symbol':symbol, 'requested_ms':requested,
+            'symbol':symbol, 'position_id':str(position_id), 'requested_ms':requested,
             'before_margin':str(number(before)), 'target_margin':str(number(target)),
-            'total':total, 'records':records}), flush=True)
+            'total':total, 'record_field':field, 'fields':keys, 'records':records}), flush=True)
     except BingXAPIError as error:
         print(json.dumps({'copy_status':'demo_margin_history_unavailable',
             'source':execution.source_address, 'stage':stage, 'api_code':error.code}), flush=True)
