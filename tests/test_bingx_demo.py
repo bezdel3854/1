@@ -47,7 +47,7 @@ class DemoTests(unittest.TestCase):
             self.assertEqual(kwargs['symbol'], 'BTC-USDT')
             self.assertEqual(kwargs['startTime'], requested-60000)
             self.assertEqual(Path(path).read_bytes(), previous)
-            item = json.loads(out.getvalue())
+            item = json.loads(out.getvalue().splitlines()[-1])
             self.assertEqual(item['copy_status'], 'demo_margin_history_audit')
             self.assertEqual(item['records'][0]['amount'], '1.2816')
             self.assertNotIn('secret', out.getvalue())
@@ -56,6 +56,22 @@ class DemoTests(unittest.TestCase):
             x._request.reset_mock()
             audit_closed_margin_history(x)
             x._request.assert_not_called()
+
+    def test_margin_history_missing_data_is_explicitly_diagnosed(self):
+        with tempfile.TemporaryDirectory() as root:
+            x = BingXDemoExecution('demo','secret',root+'/vst.sqlite',allocation=300,
+                                  source_client=None,source_address='source')
+            response = io.BytesIO(b'{"code":0,"msg":""}')
+            response.status = 200
+            with patch('research.trader_review.bingx_execution.urlopen',return_value=response) as req:
+                with patch('sys.stdout', new_callable=io.StringIO) as out:
+                    with self.assertRaises(ValueError):
+                        x._request('GET','positionMargin/history',version=1,
+                                   symbol='BTC-USDT',positionId='12')
+            self.assertEqual(req.call_args.args[0].get_method(),'GET')
+            self.assertEqual(json.loads(out.getvalue()),{
+                'copy_status':'demo_margin_history_reply_unreadable',
+                'reply_issue':'success_data_missing'})
 
     def test_closed_margin_history_empty_is_not_a_verification_or_retry(self):
         with tempfile.TemporaryDirectory() as root:
@@ -71,7 +87,7 @@ class DemoTests(unittest.TestCase):
             x._request = Mock(return_value={'total':0,'list':[]})
             with patch('sys.stdout', new_callable=io.StringIO) as out:
                 audit_closed_margin_history(x)
-            self.assertEqual(json.loads(out.getvalue())['total'],0)
+            self.assertEqual(json.loads(out.getvalue().splitlines()[-1])['total'],0)
             x._request.assert_called_once()
             with sqlite3.connect(path) as db:
                 self.assertEqual(db.execute('SELECT result FROM copy_margin_dispatch').fetchone()[0],result)
@@ -79,8 +95,17 @@ class DemoTests(unittest.TestCase):
             x._request = Mock(side_effect=BingXAPIError(100400,'unsupported'))
             with patch('sys.stdout', new_callable=io.StringIO) as out:
                 audit_closed_margin_history(x)
-            self.assertEqual(json.loads(out.getvalue())['copy_status'],'demo_margin_history_unavailable')
+            self.assertEqual(json.loads(out.getvalue().splitlines()[-1])['copy_status'],'demo_margin_history_unavailable')
             x._request.assert_called_once()
+            x._request = Mock(return_value={'total':'0','list':[]})
+            with patch('sys.stdout', new_callable=io.StringIO) as out:
+                audit_closed_margin_history(x)
+            self.assertEqual(json.loads(out.getvalue().splitlines()[-1])['total'],0)
+            x._request = Mock(return_value={})
+            with patch('sys.stdout', new_callable=io.StringIO) as out:
+                audit_closed_margin_history(x)
+            self.assertEqual(json.loads(out.getvalue().splitlines()[-1])['copy_status'],
+                             'demo_margin_history_schema_unexpected')
 
     def test_source_fill_fees_and_funding_are_not_margin_transfers(self):
         with tempfile.TemporaryDirectory() as root:

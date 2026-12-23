@@ -195,9 +195,14 @@ class BingXExecution:
         # proof of application; the worker independently verifies readback.
         demo_margin_write = (self.environment == 'demo' and method == 'POST'
                              and path == 'trade/positionMargin')
+        demo_margin_history = (self.environment == 'demo' and method == 'GET'
+                               and path == 'positionMargin/history')
         http_success = False
 
         def report_margin_reply(kind):
+            if demo_margin_history:
+                print(json.dumps({'copy_status': 'demo_margin_history_reply_unreadable',
+                                  'reply_issue': kind}), flush=True)
             if demo_margin_write:
                 print(json.dumps({'copy_status': 'demo_margin_reply_unreadable',
                                   'reply_issue': kind}), flush=True)

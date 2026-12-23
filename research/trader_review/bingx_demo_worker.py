@@ -575,6 +575,7 @@ def audit_closed_margin_history(execution):
     """
     if execution.environment != 'demo' or execution.api_origin != 'https://open-api-vst.bingx.com':
         return
+    stage = "journal"
     try:
         # Open the existing journal without writes and release it before network I/O.
         uri = Path(execution.journal_path).resolve().as_uri() + '?mode=ro'
@@ -596,15 +597,31 @@ def audit_closed_margin_history(execution):
                 or type(requested) is not int or requested <= 0 or requested > now
                 or now-requested > 30*24*60*60*1000):
             return
+        stage = "identity"
         execution.verify_account_identity()
         start, end = max(0, requested-60_000), min(now, requested+6*60*60*1000)
+        print(json.dumps({'copy_status':'demo_margin_history_requested',
+            'source':execution.source_address, 'dispatch_id':dispatch,
+            'symbol':symbol, 'requested_ms':requested,
+            'before_margin':str(number(before)), 'target_margin':str(number(target))}), flush=True)
+        stage = "request"
         data = execution._request('GET', 'positionMargin/history', version=1,
             symbol=symbol, positionId=position_id, startTime=start, endTime=end,
             pageIndex=1, pageSize=20)
-        if (not isinstance(data, dict) or type(data.get('total')) is not int
-                or data['total'] < 0 or not isinstance(data.get('list'), list)
-                or len(data['list']) > 20 or any(not isinstance(r, dict) for r in data['list'])):
-            raise ValueError('Malformed margin history')
+        stage = "schema"
+        total = data.get('total') if isinstance(data, dict) else None
+        rows = data.get('list') if isinstance(data, dict) else None
+        # The documentation says integer; permit an exact nonnegative digit string.
+        if (type(total) not in (int, str) or not str(total).isdigit()
+                or not isinstance(rows, list) or len(rows) > 20
+                or any(not isinstance(r, dict) for r in rows)):
+            print(json.dumps({'copy_status':'demo_margin_history_schema_unexpected',
+                'source':execution.source_address, 'dispatch_id':dispatch,
+                'data_type':type(data).__name__, 'total_type':type(total).__name__,
+                'list_type':type(rows).__name__,
+                'list_length':len(rows) if isinstance(rows,list) else None}), flush=True)
+            return
+        total = int(total)
         # Preserve numeric evidence only; never log raw responses, keys or signed URLs.
         allowed = ('amount', 'margin', 'marginAmount', 'changeAmount', 'type',
                    'time', 'createTime', 'updateTime', 'timestamp', 'beforeMargin',
@@ -625,13 +642,13 @@ def audit_closed_margin_history(execution):
             'source':execution.source_address, 'dispatch_id':dispatch,
             'symbol':symbol, 'requested_ms':requested,
             'before_margin':str(number(before)), 'target_margin':str(number(target)),
-            'total':data['total'], 'records':records}), flush=True)
+            'total':total, 'records':records}), flush=True)
     except BingXAPIError as error:
         print(json.dumps({'copy_status':'demo_margin_history_unavailable',
-            'source':execution.source_address, 'api_code':error.code}), flush=True)
+            'source':execution.source_address, 'stage':stage, 'api_code':error.code}), flush=True)
     except Exception as error:
         print(json.dumps({'copy_status':'demo_margin_history_unavailable',
-            'source':execution.source_address, 'error_type':type(error).__name__}), flush=True)
+            'source':execution.source_address, 'stage':stage, 'error_type':type(error).__name__}), flush=True)
 
 
 def audit_demo_margin_histories(executions):
