@@ -34,7 +34,9 @@ _MARGIN_HISTORY_QUANTUM = Decimal('.0001')
 _MARGIN_HISTORY_DELTA_UNIT = Decimal('.00000001')
 
 
-class BingXDemoExecution(StrictBingXExecution):
+class SharedParityExecution(StrictBingXExecution):
+    """Common verified-copy calculations; concrete adapters select the exchange."""
+    demo_parity = True
     required_source_protection = False
     copy_executed_entries_only = True
     adverse_entry_limit = Decimal('.002')
@@ -42,15 +44,15 @@ class BingXDemoExecution(StrictBingXExecution):
     recheck_entry_order_races = True
     refresh_new_entry_take_profit = True
 
-    def __init__(self, *args, allocation, **kwargs):
-        if kwargs.pop('environment', 'demo') != 'demo':
-            raise ValueError('Demo worker cannot use real funds')
+    def __init__(self, *args, allocation, environment, **kwargs):
+        if environment == 'live' and kwargs.get('trading_enabled', False):
+            raise CopyBlocked('live_preflight_is_read_only')
         self.full_demo_balance = allocation is None
         self.allocation = None if self.full_demo_balance else Decimal(allocation)
         if self.allocation is not None and (not self.allocation.is_finite() or self.allocation < 10):
             raise ValueError('Invalid allocation')
         self._next_margin_check = 0.0
-        super().__init__(*args, environment='demo', **kwargs)
+        super().__init__(*args, environment=environment, **kwargs)
         with sqlite3.connect(self.journal_path) as db:
             db.execute('CREATE TABLE IF NOT EXISTS copy_margin_dispatch '
                        '(id INTEGER PRIMARY KEY,epoch TEXT,position_id TEXT,symbol TEXT,'
@@ -61,11 +63,9 @@ class BingXDemoExecution(StrictBingXExecution):
                        '(dispatch_id INTEGER PRIMARY KEY, requested_ms INTEGER NOT NULL, '
                        'status TEXT NOT NULL, api_code INTEGER, error_type TEXT)')
 
-    @property
-    def api_origin(self):
-        return 'https://open-api-vst.bingx.com'
-
     def _request(self, method, path, *, _deadline_ms=None, **parameters):
+        if self.environment == 'live' and method != 'GET':
+            raise CopyBlocked('live_preflight_is_read_only')
         if path == 'trade/marginType' and method == 'GET':
             delay = self._next_margin_check - time.monotonic()
             if delay > 0:
@@ -76,7 +76,7 @@ class BingXDemoExecution(StrictBingXExecution):
 
     def equity(self):
         rows = self._request('GET', 'user/balance', version=3)
-        return balance_equity(rows, ('VST', 'USDT'))
+        return balance_equity(rows, ('VST', 'USDT') if self.environment == 'demo' else ('USDT',))
 
     def contract_capital(self):
         # A spending allocation from actual VST funds, never a fake account balance.
@@ -261,6 +261,9 @@ class BingXDemoExecution(StrictBingXExecution):
             return target
         raise ReconciliationRequired('History-verified collateral readback changed')
 
+    def _margin_history_page(self, **params):
+        return self._request('GET', 'positionMargin/history', version=1, **params)
+
     def _verify_margin_history(self, position_id, symbol, before, target, requested_ms):
         """Confirm the exact acknowledged addition, not an arbitrary record."""
         if (type(requested_ms) is not int or requested_ms <= 0 or
@@ -272,7 +275,7 @@ class BingXDemoExecution(StrictBingXExecution):
         if upper < lower:
             return None
         try:
-            page = self._request('GET','positionMargin/history',version=1,
+            page = self._margin_history_page(
                 symbol=symbol,positionId=position_id,startTime=lower,endTime=upper,
                 pageIndex=1,pageSize=20)
             if (not isinstance(page,dict) or not isinstance(page.get('records'),list)
@@ -565,6 +568,17 @@ class BingXDemoExecution(StrictBingXExecution):
             # Demo may reproduce an absent or partial source protection. Its
             # visible exits are placed and verified after the demo entry.
             return {}
+
+
+class BingXDemoExecution(SharedParityExecution):
+    @property
+    def api_origin(self):
+        return 'https://open-api-vst.bingx.com'
+
+    def __init__(self, *args, allocation, **kwargs):
+        if kwargs.pop('environment', 'demo') != 'demo':
+            raise ValueError('Demo worker cannot use real funds')
+        super().__init__(*args, allocation=allocation, environment='demo', **kwargs)
 
 
 def seed_snapshot(source, copier, execution):

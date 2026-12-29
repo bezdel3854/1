@@ -138,7 +138,7 @@ def pending_rows(db):
 def cycle(source, copier, execution, *, min_equity=Decimal('100'), allowed_symbols=None,
           copy_allocation=None, prepared_rows=None, advance_cursor=True):
     db = copier.db
-    demo = getattr(execution, 'environment', None) == 'demo'
+    demo = getattr(execution, 'environment', None) == 'demo' or getattr(execution, 'demo_parity', False) is True
     if demo:
         with db:
             db.execute('CREATE TABLE IF NOT EXISTS copy_buffered_entries '
@@ -310,7 +310,7 @@ def cycle_sources(sources, *, min_equity, allowed_symbols):
             # Do not discard reductions already committed by earlier polls.
         rows = pending_rows(copier.db)
         if getattr(execution, 'copy_executed_entries_only', False):
-            demo = getattr(execution, 'environment', None) == 'demo'
+            demo = getattr(execution, 'environment', None) == 'demo' or getattr(execution, 'demo_parity', False) is True
             rows = batch_executed_entries(copier.db, rows, same_timestamp=not demo,
                                           allow_unclaimed_growth=demo, demo_full_closes=demo)
         for row in rows:
@@ -410,66 +410,13 @@ def main():
     if args.enable_orders:
         if not os.environ.get('BINGX_ACCOUNT_UID', '').isdigit():
             parser.error('Set BINGX_ACCOUNT_UID from the verified intended exchange account before enabling orders')
-        execution = StrictBingXExecution(
-            os.environ['BINGX_API_KEY'], os.environ['BINGX_API_SECRET'], args.db,
-            trading_enabled=True, source_client=PublicInfo(), source_address=args.address,
-            expected_uid=os.environ['BINGX_ACCOUNT_UID'], live_allocation=args.allocation,
-            use_account_equity=args.use_account_equity, adverse_entry_limit=Decimal('.002'))
-    else:
-        execution = BingXExecution(os.environ['BINGX_API_KEY'], os.environ['BINGX_API_SECRET'],
-                                   ':memory:', trading_enabled=False)
-    if not args.enable_orders:
-        while True:
-            print(json.dumps({"balance_read": execution.equity().is_finite(),
-                              "positions_read": isinstance(execution._request("GET", "user/positions"), list),
-                              "real_orders_enabled": False}))
-            if args.once:
-                return
-            time.sleep(60)
-    with args.db.with_suffix(".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        paths = [args.db, *(args.db.with_name(f'{args.db.stem}-{a[2:]}{args.db.suffix}')
-                            for a in addresses[1:])]
-        workers = []
-        for index, (address, path) in enumerate(zip(addresses, paths)):
-            runner = execution if index == 0 else StrictBingXExecution(
-                os.environ['BINGX_API_KEY'], os.environ['BINGX_API_SECRET'], path, trading_enabled=True,
-                source_client=PublicInfo(), source_address=address,
-                expected_uid=execution.expected_uid, live_allocation=args.allocation,
-                use_account_equity=args.use_account_equity, adverse_entry_limit=Decimal('.002'))
-            observer = Observer(path, address, "Hyperliquid BingX copy")
-            source = FillObserver(observer.db, address)
-            copier = HyperliquidBingXCopy(observer.db, runner, time.time_ns() // 1_000_000)
-            runner.peer_journals = tuple(other for other in paths if other != path)
-            workers.append((source, copier, runner))
-        if args.copy_add_once:
-            workers[0][1].arm_add_once(time.time_ns() // 1_000_000)
-        from .late_entry_probe import start_probe
-        start_probe(args.db)
-        from .bingx_account_stream import AccountOrderStream
-        account_stream = AccountOrderStream(execution, paths[0])
-        for _, _, runner in workers:
-            runner.account_stream = account_stream
-            runner.event_journal_path = paths[0]
-        account_stream.start()
-        from .copy_health import start_health
-        start_health(execution, paths)
-        while True:
-            try:
-                allowed = frozenset(args.symbols) if args.symbols else None
-                if len(workers) == 1:
-                    cycle(*workers[0], min_equity=args.min_equity, allowed_symbols=allowed)
-                else:
-                    cycle_sources(workers, min_equity=args.min_equity, allowed_symbols=allowed)
-            except (OSError, ValueError, RuntimeError) as error:
-                # Keep polling, but do not advance the failed signal, alter the
-                # position journal, or send another POST for its client ID.
-                print(json.dumps({"copy_status": "blocked", "error_type": type(error).__name__}), flush=True)
-                if args.once:
-                    raise
-            if args.once:
-                return
-            time.sleep(5)
+        parser.error('Live parity preparation is read-only; real orders disabled')
+    if args.copy_add_once:
+        parser.error('Existing source positions must not be copied')
+    from .bingx_live_preflight import run_read_only
+    run_read_only(os.environ['BINGX_API_KEY'], os.environ['BINGX_API_SECRET'],
+                  os.environ.get('BINGX_ACCOUNT_UID', ''), addresses, PublicInfo,
+                  allocation=args.allocation, min_equity=args.min_equity, once=args.once)
 
 
 if __name__ == "__main__":

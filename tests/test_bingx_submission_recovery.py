@@ -189,37 +189,36 @@ class SubmissionRecoveryTests(unittest.TestCase):
                 self.execution.submit('signal', 'HYPE-USDT', 'BUY', Decimal('2'))
             request.assert_not_called()
 
-    def test_worker_stays_alive_and_retries_polling_when_copy_is_blocked(self):
-        # Import without network/feed dependencies, then exercise the actual
-        # main loop. The trading adapter and all polling are mocked.
-        feed = types.ModuleType('research.trader_review.finmonster_feed')
-        feed.Observer = unittest.mock.Mock()
-        hyper = types.ModuleType('research.trader_review.hyperliquid_feed')
-        hyper.FillObserver = unittest.mock.Mock()
-        worker = importlib.import_module('research.trader_review.bingx_copy_worker')
+    def test_live_preflight_stays_alive_and_retries_polling_when_read_is_blocked(self):
+        # The candidate is read-only. Verify the actual polling entry point
+        # survives the same transient exceptions without logging secrets.
+        from research.trader_review import bingx_live_preflight as preflight
         class EndTest(Exception):
             pass
-        argv = ['worker', '--db', self.folder.name + '/hyperliquid-bingx-live.sqlite',
-                '--address', '0x' + '1' * 40, '--enable-orders']
-        with patch.object(sys, 'argv', argv), patch.dict('os.environ', {
-                'BINGX_API_KEY': 'test', 'BINGX_API_SECRET': 'test', 'BINGX_ACCOUNT_UID': '123'}), \
-                patch.object(worker, 'Observer', feed.Observer), \
-                patch.object(worker, 'FillObserver', hyper.FillObserver), \
-                patch.object(worker, 'BingXExecution'), patch.object(worker, 'HyperliquidBingXCopy'), \
-                patch('research.trader_review.late_entry_probe.start_probe'), \
-                patch('research.trader_review.copy_health.start_health'), \
-                patch('research.trader_review.bingx_account_stream.AccountOrderStream'), \
-                patch.object(worker, 'cycle', side_effect=[
-                    TimeoutError('private-key'), ValueError('invalid response'),
-                    RuntimeError('unconfirmed execution'), ReconciliationRequired('blocked')]) as cycle, \
-                patch.object(worker.time, 'sleep', side_effect=[None, None, None, EndTest]), \
+        with patch.object(preflight, 'snapshot_live_preflight', side_effect=[
+                TimeoutError('private-key'), ValueError('invalid response'),
+                RuntimeError('unconfirmed execution'), ReconciliationRequired('blocked')]) as snapshot, \
+                patch('time.sleep', side_effect=[None, None, None, EndTest]), \
                 patch('builtins.print') as output:
             with self.assertRaises(EndTest):
-                worker.main()
-            self.assertEqual(cycle.call_count, 4)
+                preflight.run_read_only('test', 'test', '123', ['0x'+'1'*40], Mock)
+            self.assertEqual(snapshot.call_count, 4)
             self.assertEqual(output.call_count, 4)
             self.assertNotIn('private-key', str(output.call_args_list))
-            self.assertEqual(json.loads(output.call_args.args[0])['copy_status'], 'blocked')
+            report=json.loads(output.call_args.args[0])
+            self.assertFalse(report['real_orders_enabled'])
+            self.assertEqual(report['preflight_blocked'], 'ReconciliationRequired')
+
+    def test_candidate_cli_rejects_order_enable_before_network(self):
+        worker=importlib.import_module('research.trader_review.bingx_copy_worker')
+        argv=['worker','--db',self.folder.name+'/hyperliquid-bingx-live.sqlite',
+              '--address','0x'+'1'*40,'--enable-orders']
+        with patch.object(sys,'argv',argv), patch.dict('os.environ',{'BINGX_ACCOUNT_UID':'123'}), \
+                patch.object(worker,'StrictBingXExecution') as execution:
+            with self.assertRaises(SystemExit) as error:
+                worker.main()
+            self.assertEqual(error.exception.code,2)
+            execution.assert_not_called()
 
     def test_failed_source_cannot_starve_peer_reduction_or_advance_its_own_cursor(self):
         worker = importlib.import_module('research.trader_review.bingx_copy_worker')

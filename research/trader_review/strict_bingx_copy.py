@@ -132,6 +132,7 @@ def source_snapshot(client, address, *, allow_entry_growth=False,
 
 class StrictBingXExecution(BingXExecution):
     strict_sizing = True
+    demo_parity = False
     required_source_protection = False
     copy_executed_entries_only = True
     peer_journals = ()
@@ -255,7 +256,7 @@ class StrictBingXExecution(BingXExecution):
                                 for_exit_sync=for_exit_sync,
                                 allow_isolated_collateral=self.supports_isolated_collateral,
                                 isolated_accounting=self.isolated_accounting,
-                                allow_native_tp_limit_default=(self.environment == 'demo'))
+                                allow_native_tp_limit_default=(self.environment == 'demo' or self.demo_parity))
 
     def _entry_contract(self, symbol, ratio, quantity, deadline_ms, *, stage):
         if self.recheck_entry_order_races and deadline_ms is not None:
@@ -348,7 +349,7 @@ class StrictBingXExecution(BingXExecution):
             raise CopyBlocked('symbol_reserved_by_another_trader')
         if any(p.get('symbol') not in managed_symbols | peer_symbols for p in all_positions):
             raise CopyBlocked('manual_or_unowned_position_requires_separate_copy_account')
-        if self.environment == 'demo' and before:
+        if (self.environment == 'demo' or self.demo_parity) and before:
             # One request per endpoint, no order writes in parallel. Keep the
             # whole-account read above and the final pre-dispatch checks below.
             with ThreadPoolExecutor(max_workers=2) as pool:
@@ -371,7 +372,7 @@ class StrictBingXExecution(BingXExecution):
         if (side == 'BUY') != (contract.position_side == 'LONG'):
             raise CopyBlocked('source_reversed_before_dispatch')
         brackets = self.entry_brackets(contract)
-        if self.environment == 'demo' and before:
+        if (self.environment == 'demo' or self.demo_parity) and before:
             with ThreadPoolExecutor(max_workers=3) as pool:
                 leverage_read = pool.submit(self._request, 'GET', 'trade/leverage', symbol=symbol)
                 margin_read = pool.submit(self._request, 'GET', 'trade/marginType', symbol=symbol)
@@ -398,7 +399,7 @@ class StrictBingXExecution(BingXExecution):
         if latest.fingerprint() != contract.fingerprint():
             old_exits = set(contract.exits)
             added = tuple(order for order in latest.exits if order not in old_exits)
-            if (self.refresh_new_entry_take_profit and self.environment == 'demo'
+            if (self.refresh_new_entry_take_profit and (self.environment == 'demo' or self.demo_parity)
                     and deadline_ms is not None and not before and not actual
                     and replace(latest, exits=contract.exits).fingerprint() == contract.fingerprint()
                     and len(latest.exits) == len(contract.exits) + 1
